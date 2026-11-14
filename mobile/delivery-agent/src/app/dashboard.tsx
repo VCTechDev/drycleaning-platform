@@ -1,42 +1,315 @@
-import { Image } from 'expo-image';
 import { router } from 'expo-router';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Pressable,
+  AppState,
+  type AppStateStatus,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   View,
-  useWindowDimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { AvailabilityCard } from '../components/dashboard/AvailabilityCard';
+import { CurrentTaskCard } from '../components/dashboard/CurrentTaskCard';
+import { DashboardBottomNav } from '../components/dashboard/DashboardBottomNav';
+import {
+  DashboardErrorState,
+  RefreshErrorBanner,
+} from '../components/dashboard/DashboardErrorState';
+import { DashboardHeader } from '../components/dashboard/DashboardHeader';
+import { DashboardSkeleton } from '../components/dashboard/DashboardSkeleton';
+import {
+  HistoryTabView,
+  ProfileTabView,
+  TasksTabView,
+} from '../components/dashboard/DashboardTabsContent';
+import { MetricCardsGrid } from '../components/dashboard/MetricCardsGrid';
+import { OfflineGreetingView } from '../components/dashboard/OfflineGreetingView';
+import { PendingOffersSection } from '../components/dashboard/PendingOffersSection';
 import { useAuth } from '../context/AuthContext';
+import { ApiError } from '../services/api';
+import {
+  appendLoadedTasksStable,
+  applyConfirmedAvailability,
+  computeCombinedTasksSummary,
+  createDashboardSequencer,
+  type DashboardErrorInfo,
+  evaluateAppStateGreeting,
+  mergeSnapshotRespectingAvailabilityEpoch,
+  mergeUniqueTasksById,
+  parseNextPageNumber,
+  shouldRefreshDashboardAfterAvailabilityChange,
+} from '../services/dashboardState';
+import {
+  type DashboardSnapshot,
+  fetchDashboardSnapshot,
+  fetchDeliveryAgentTasks,
+  updateDeliveryAgentAvailability,
+} from '../services/logistics';
+import type { DashboardTab, PendingOfferItem } from '../types/logistics';
 
-function ArrowIcon() {
-  return (
-    <View style={styles.arrowIcon} accessible={false}>
-      <View style={styles.arrowLine} />
-      <View style={styles.arrowHeadTop} />
-      <View style={styles.arrowHeadBottom} />
-    </View>
-  );
+const EMPTY_PENDING_OFFERS: PendingOfferItem[] = [];
+
+function mapDashboardError(error: unknown): DashboardErrorInfo {
+  if (error instanceof ApiError) {
+    return {
+      isNetworkError: error.status === 0,
+      message: error.message,
+    };
+  }
+  return {
+    isNetworkError: false,
+    message: 'Unable to load dashboard right now. Please try again.',
+  };
 }
 
 export default function DashboardScreen() {
-  const { height: screenHeight } = useWindowDimensions();
-  const bannerHeight = screenHeight * 0.45;
-  const { user, isAuthenticated, isLoading, logout } = useAuth();
-  const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const { user, isAuthenticated, isLoading: isAuthLoading, logout } = useAuth();
+
+  const [activeTab, setActiveTab] = useState<DashboardTab>('home');
+  const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
+  const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [isRetrying, setIsRetrying] = useState<boolean>(false);
+  const [errorState, setErrorState] = useState<DashboardErrorInfo | null>(null);
+
+  const [isUpdatingAvailability, setIsUpdatingAvailability] = useState<boolean>(false);
+  const [availabilityError, setAvailabilityError] = useState<string | null>(null);
+  const [showWelcomeGreeting, setShowWelcomeGreeting] = useState<boolean>(false);
+
+  const [isLoadingMoreTasks, setIsLoadingMoreTasks] = useState<boolean>(false);
+  const [tasksLoadMoreError, setTasksLoadMoreError] = useState<string | null>(null);
+
+  const [isLoggingOut, setIsLoggingOut] = useState<boolean>(false);
+
+  const [sequencer] = useState(() => createDashboardSequencer());
+  const isRefreshingRef = useRef<boolean>(false);
+  const isRetryingRef = useRef<boolean>(false);
+  const wasBackgroundedRef = useRef<boolean>(false);
+  const isOnlineRef = useRef<boolean>(false);
+  const showWelcomeGreetingRef = useRef<boolean>(false);
 
   useEffect(() => {
-    if (!isLoading && !isAuthenticated) {
+    isOnlineRef.current = snapshot?.availability.is_online ?? false;
+  }, [snapshot?.availability.is_online]);
+
+  useEffect(() => {
+    showWelcomeGreetingRef.current = showWelcomeGreeting;
+  }, [showWelcomeGreeting]);
+
+  useEffect(() => {
+    if (!isAuthLoading && !isAuthenticated) {
       router.replace('/');
     }
-  }, [isAuthenticated, isLoading]);
+  }, [isAuthenticated, isAuthLoading]);
 
-  const handleSignOut = async () => {
+  // Show contextual "Welcome Back!" greeting only after genuine background -> active return while offline
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      const outcome = evaluateAppStateTransitionHelper(
+        nextState,
+        wasBackgroundedRef.current,
+        isOnlineRef.current,
+        showWelcomeGreetingRef.current
+      );
+      wasBackgroundedRef.current = outcome.nextWasBackgrounded;
+      if (outcome.nextShowGreeting !== showWelcomeGreetingRef.current) {
+        showWelcomeGreetingRef.current = outcome.nextShowGreeting;
+        setShowWelcomeGreeting(outcome.nextShowGreeting);
+      }
+    });
+
+    return () => subscription.remove();
+  }, []);
+
+  const commitSnapshotIfLatest = useCallback(
+    (
+      token: ReturnType<typeof sequencer.beginSnapshot>,
+      nextSnapshot: DashboardSnapshot
+    ): boolean => {
+      if (!sequencer.isLatestSnapshot(token)) {
+        return false;
+      }
+
+      const availabilityMutated = sequencer.wasAvailabilityConfirmedAfter(token);
+      setSnapshot((prev) =>
+        mergeSnapshotRespectingAvailabilityEpoch(prev, nextSnapshot, availabilityMutated)
+      );
+      if (!availabilityMutated) {
+        isOnlineRef.current = nextSnapshot.availability.is_online;
+        setAvailabilityError(null);
+      }
+      sequencer.markSnapshotCommitted();
+      setErrorState(null);
+      setIsLoadingMoreTasks(false);
+      setTasksLoadMoreError(null);
+      return true;
+    },
+    [sequencer]
+  );
+
+  const executeSequencedSnapshot = useCallback(async () => {
+    const token = sequencer.beginSnapshot();
+    try {
+      const nextSnapshot = await fetchDashboardSnapshot();
+      commitSnapshotIfLatest(token, nextSnapshot);
+    } catch (error) {
+      if (sequencer.isLatestSnapshot(token)) {
+        setErrorState(mapDashboardError(error));
+      }
+    }
+  }, [commitSnapshotIfLatest, sequencer]);
+
+  // Initial dashboard data fetch after authentication resolves
+  useEffect(() => {
+    if (isAuthLoading || !isAuthenticated) return;
+    let isCancelled = false;
+    const token = sequencer.beginSnapshot();
+
+    async function loadInitialSnapshot() {
+      try {
+        const nextSnapshot = await fetchDashboardSnapshot();
+        if (!isCancelled) {
+          commitSnapshotIfLatest(token, nextSnapshot);
+        }
+      } catch (error) {
+        if (!isCancelled && sequencer.isLatestSnapshot(token)) {
+          setErrorState(mapDashboardError(error));
+        }
+      } finally {
+        if (!isCancelled) {
+          setIsLoadingData(false);
+        }
+      }
+    }
+
+    loadInitialSnapshot();
+    return () => {
+      isCancelled = true;
+    };
+  }, [isAuthLoading, isAuthenticated, commitSnapshotIfLatest, sequencer]);
+
+  const handleRefresh = useCallback(async () => {
+    if (isRefreshingRef.current) return;
+    isRefreshingRef.current = true;
+    setIsRefreshing(true);
+    try {
+      await executeSequencedSnapshot();
+    } finally {
+      isRefreshingRef.current = false;
+      setIsRefreshing(false);
+    }
+  }, [executeSequencedSnapshot]);
+
+  const handleRetry = useCallback(async () => {
+    if (isRetryingRef.current) return;
+    isRetryingRef.current = true;
+    setIsRetrying(true);
+    try {
+      await executeSequencedSnapshot();
+    } finally {
+      isRetryingRef.current = false;
+      setIsRetrying(false);
+    }
+  }, [executeSequencedSnapshot]);
+
+  const handleToggleAvailability = useCallback(
+    async (nextOnline: boolean) => {
+      if (!sequencer.beginAvailabilityToggle()) return;
+      setIsUpdatingAvailability(true);
+
+      try {
+        const updated = await updateDeliveryAgentAvailability(nextOnline);
+        sequencer.confirmAvailabilityMutation();
+        isOnlineRef.current = updated.is_online;
+        showWelcomeGreetingRef.current = false;
+        setShowWelcomeGreeting(false);
+        setAvailabilityError(null);
+
+        setSnapshot((prev) => applyConfirmedAvailability(prev, updated));
+
+        // Only refresh tasks & counts when transitioning Online; preserve cached tasks when going Offline
+        if (shouldRefreshDashboardAfterAvailabilityChange(updated.is_online)) {
+          await executeSequencedSnapshot();
+        }
+      } catch (error) {
+        const mapped = mapDashboardError(error);
+        setAvailabilityError(mapped.message);
+      } finally {
+        sequencer.finishAvailabilityToggle();
+        setIsUpdatingAvailability(false);
+      }
+    },
+    [executeSequencedSnapshot, sequencer]
+  );
+
+  const handleLoadMoreTasks = useCallback(async () => {
+    if (!snapshot) return;
+    const { inProgress, assigned } = snapshot;
+    if (inProgress.nextPage === null && assigned.nextPage === null) return;
+
+    const pageToken = sequencer.beginTasksLoadMore();
+    if (!pageToken) return;
+
+    setIsLoadingMoreTasks(true);
+    setTasksLoadMoreError(null);
+
+    try {
+      const [nextInProgressRes, nextAssignedRes] = await Promise.all([
+        inProgress.nextPage !== null
+          ? fetchDeliveryAgentTasks({ status: 'in_progress', page: inProgress.nextPage })
+          : Promise.resolve(null),
+        assigned.nextPage !== null
+          ? fetchDeliveryAgentTasks({ status: 'assigned', page: assigned.nextPage })
+          : Promise.resolve(null),
+      ]);
+
+      if (!sequencer.isLatestTasksLoadMore(pageToken)) {
+        return;
+      }
+
+      const newlyFetched = [
+        ...(nextInProgressRes?.results ?? []),
+        ...(nextAssignedRes?.results ?? []),
+      ];
+
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          inProgress: nextInProgressRes
+            ? {
+                items: mergeUniqueTasksById(prev.inProgress.items, nextInProgressRes.results),
+                totalCount: nextInProgressRes.count,
+                nextPage: parseNextPageNumber(nextInProgressRes.next),
+              }
+            : prev.inProgress,
+          assigned: nextAssignedRes
+            ? {
+                items: mergeUniqueTasksById(prev.assigned.items, nextAssignedRes.results),
+                totalCount: nextAssignedRes.count,
+                nextPage: parseNextPageNumber(nextAssignedRes.next),
+              }
+            : prev.assigned,
+          tasksFeedItems: appendLoadedTasksStable(prev.tasksFeedItems, newlyFetched),
+        };
+      });
+    } catch (error) {
+      if (sequencer.isLatestTasksLoadMore(pageToken)) {
+        setTasksLoadMoreError(mapDashboardError(error).message);
+      }
+    } finally {
+      if (sequencer.isLatestTasksLoadMore(pageToken)) {
+        sequencer.finishTasksLoadMore();
+        setIsLoadingMoreTasks(false);
+      }
+    }
+  }, [sequencer, snapshot]);
+
+  const handleSignOut = useCallback(async () => {
     setIsLoggingOut(true);
     try {
       await logout();
@@ -44,347 +317,272 @@ export default function DashboardScreen() {
     } finally {
       setIsLoggingOut(false);
     }
-  };
+  }, [logout]);
 
-  if (isLoading || !user) {
+  if (isAuthLoading || !user) {
     return (
       <SafeAreaView style={styles.safeArea}>
-        <View style={styles.loadingContainer}>
+        <View style={styles.sessionLoadingContainer}>
           <ActivityIndicator size="large" color="#2563EB" />
-          <Text style={styles.loadingText}>Loading session...</Text>
+          <Text style={styles.sessionLoadingText}>Loading session...</Text>
         </View>
       </SafeAreaView>
     );
   }
 
-  return (
-    <SafeAreaView style={styles.safeArea} edges={['bottom', 'left', 'right']}>
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        showsVerticalScrollIndicator={false}
-        bounces={false}>
-        <View style={styles.screenContent}>
-          <View style={styles.hero}>
-            <View style={[styles.bannerFrame, { height: bannerHeight }]}>
-              <Image
-                source={require('@/assets/images/auth/delivery-banner.png')}
-                style={styles.bannerImage}
-                contentFit="cover"
-                contentPosition={{ top: '65%', left: '10%', right: '10%' }}
-                accessibilityLabel="VeeCleen delivery agent with branded van"
-              />
+  const refreshBanner =
+    errorState && snapshot ? (
+      <RefreshErrorBanner
+        isNetworkError={errorState.isNetworkError}
+        message={errorState.message}
+        isRetrying={isRetrying}
+        onRetry={handleRetry}
+      />
+    ) : null;
 
-              <View style={styles.heroCopy}>
-                <Image
-                  source={require('@/assets/images/brand/veecleen-logo.png')}
-                  style={styles.brandLogo}
-                  contentFit="contain"
-                  accessibilityLabel="VeeCleen logo"
-                />
+  const renderHomeContent = () => {
+    if (isLoadingData && !snapshot) {
+      return <DashboardSkeleton />;
+    }
 
-                <View style={styles.roleBadge}>
-                  <View style={styles.roleBadgeDot} />
-                  <Text style={styles.roleBadgeText}>DELIVERY AGENT PORTAL</Text>
-                </View>
-                <Text style={styles.heading}>Agent Portal</Text>
-                <Text style={styles.subheading}>
-                  Signed in as{'\n'}{user.agent_id || user.username}
-                </Text>
-              </View>
-            </View>
-          </View>
+    if (errorState && !snapshot) {
+      return (
+        <DashboardErrorState
+          isNetworkError={errorState.isNetworkError}
+          message={errorState.message}
+          isRetrying={isRetrying}
+          onRetry={handleRetry}
+        />
+      );
+    }
 
-          <View style={styles.contentWrapper}>
-            <View style={styles.card}>
-              <Text style={styles.sectionTitle}>Account Information</Text>
-
-              <View style={styles.infoRow}>
-                <Text style={styles.infoLabel}>Agent ID</Text>
-                <Text style={styles.infoValue}>{user.agent_id || '—'}</Text>
-              </View>
-
-              <View style={styles.infoRow}>
-                <Text style={styles.infoLabel}>Username</Text>
-                <Text style={styles.infoValue}>{user.username}</Text>
-              </View>
-
-              <View style={styles.infoRow}>
-                <Text style={styles.infoLabel}>Registered Email</Text>
-                <Text style={styles.infoValue}>{user.email}</Text>
-              </View>
-
-              <View style={styles.infoRowLast}>
-                <Text style={styles.infoLabel}>Role</Text>
-                <View style={styles.statusPill}>
-                  <Text style={styles.statusPillText}>Delivery Agent</Text>
-                </View>
-              </View>
-
-              <Pressable
-                style={({ pressed }) => [
-                  styles.logoutButton,
-                  pressed && styles.logoutButtonPressed,
-                  isLoggingOut && styles.logoutButtonDisabled,
-                ]}
-                onPress={handleSignOut}
-                disabled={isLoggingOut}
-                accessibilityRole="button"
-                accessibilityLabel="Sign out of delivery agent account">
-                {isLoggingOut ? (
-                  <ActivityIndicator color="#FFFFFF" size="small" style={{ marginRight: 8 }} />
-                ) : null}
-                <Text style={styles.logoutButtonText}>
-                  {isLoggingOut ? 'Signing out...' : 'Sign Out'}
-                </Text>
-                {!isLoggingOut ? <ArrowIcon /> : null}
-              </Pressable>
-            </View>
-
-            <Text style={styles.footerText}>
-              VeeCleen Logistics Platform {'\u2022'} v1.0.0
-            </Text>
-          </View>
+    if (snapshot && !snapshot.availability.is_online) {
+      return (
+        <View style={styles.offlineWrapper}>
+          {refreshBanner ? (
+            <View style={styles.offlineBannerContainer}>{refreshBanner}</View>
+          ) : null}
+          <OfflineGreetingView
+            showWelcomeGreeting={showWelcomeGreeting}
+            isActive={snapshot.availability.is_active}
+            isUpdating={isUpdatingAvailability}
+            errorMessage={availabilityError}
+            onGoOnline={() => handleToggleAvailability(true)}
+          />
         </View>
-      </ScrollView>
+      );
+    }
+
+    if (!snapshot) {
+      return <DashboardSkeleton />;
+    }
+
+    return (
+      <View style={styles.onlineBody}>
+        {refreshBanner}
+
+        <AvailabilityCard
+          isOnline={snapshot.availability.is_online}
+          isActive={snapshot.availability.is_active}
+          isUpdating={isUpdatingAvailability}
+          errorMessage={availabilityError}
+          onToggle={handleToggleAvailability}
+        />
+
+        <MetricCardsGrid metrics={snapshot.metrics} />
+
+        <CurrentTaskCard
+          task={snapshot.currentTask}
+          onViewDetails={() => setActiveTab('tasks')}
+        />
+
+        <PendingOffersSection
+          offers={EMPTY_PENDING_OFFERS}
+          isOfferFeedAvailable={false}
+        />
+      </View>
+    );
+  };
+
+  const renderTabBody = () => {
+    if (activeTab === 'home') {
+      return renderHomeContent();
+    }
+
+    if (activeTab === 'tasks') {
+      if (isLoadingData && !snapshot) return <DashboardSkeleton />;
+      if (errorState && !snapshot) {
+        return (
+          <DashboardErrorState
+            isNetworkError={errorState.isNetworkError}
+            message={errorState.message}
+            isRetrying={isRetrying}
+            onRetry={handleRetry}
+          />
+        );
+      }
+      const tasksSummary = snapshot
+        ? computeCombinedTasksSummary(snapshot.inProgress, snapshot.assigned)
+        : { totalCount: 0, hasMore: false };
+      const combinedTasks = snapshot ? snapshot.tasksFeedItems : [];
+
+      return (
+        <TasksTabView
+          tasks={combinedTasks}
+          totalCount={tasksSummary.totalCount}
+          hasMore={tasksSummary.hasMore}
+          isLoadingMore={isLoadingMoreTasks}
+          loadMoreError={tasksLoadMoreError}
+          refreshErrorBanner={refreshBanner}
+          onLoadMore={handleLoadMoreTasks}
+        />
+      );
+    }
+
+    if (activeTab === 'history') {
+      if (isLoadingData && !snapshot) return <DashboardSkeleton />;
+      if (errorState && !snapshot) {
+        return (
+          <DashboardErrorState
+            isNetworkError={errorState.isNetworkError}
+            message={errorState.message}
+            isRetrying={isRetrying}
+            onRetry={handleRetry}
+          />
+        );
+      }
+      return (
+        <HistoryTabView
+          completedTasks={snapshot?.completed.items ?? []}
+          refreshErrorBanner={refreshBanner}
+        />
+      );
+    }
+
+    return (
+      <ProfileTabView
+        user={user}
+        availability={snapshot?.availability ?? null}
+        isLoggingOut={isLoggingOut}
+        refreshErrorBanner={refreshBanner}
+        onSignOut={handleSignOut}
+      />
+    );
+  };
+
+  const isOfflineFullView =
+    activeTab === 'home' &&
+    !isLoadingData &&
+    snapshot !== null &&
+    !snapshot.availability.is_online;
+
+  const isFullHeightState =
+    isOfflineFullView ||
+    (Boolean(errorState) &&
+      !snapshot &&
+      (activeTab === 'home' || activeTab === 'tasks' || activeTab === 'history'));
+
+  return (
+    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
+      <View style={styles.screenRoot}>
+        <View style={styles.topWaveBackdrop} pointerEvents="none" />
+
+        <View style={styles.maxWidthFrame}>
+          <DashboardHeader />
+
+          <ScrollView
+            style={styles.scrollView}
+            contentContainerStyle={[
+              styles.scrollContent,
+              isFullHeightState && styles.scrollContentCentered,
+            ]}
+            showsVerticalScrollIndicator={false}
+            refreshControl={
+              <RefreshControl
+                refreshing={isRefreshing}
+                onRefresh={handleRefresh}
+                tintColor="#2563EB"
+                colors={['#2563EB']}
+              />
+            }>
+            {renderTabBody()}
+          </ScrollView>
+        </View>
+
+        <DashboardBottomNav activeTab={activeTab} onSelectTab={setActiveTab} />
+      </View>
     </SafeAreaView>
   );
+}
+
+function evaluateAppStateTransitionHelper(
+  nextAppState: AppStateStatus,
+  wasBackgrounded: boolean,
+  isOnline: boolean,
+  currentShowGreeting: boolean
+) {
+  return evaluateAppStateGreeting({
+    nextAppState,
+    wasBackgrounded,
+    isOnline,
+    currentShowGreeting,
+  });
 }
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#F8FAFC',
+    backgroundColor: '#F5F8FF',
   },
-  scrollContent: {
-    flexGrow: 1,
-    paddingBottom: 20,
+  screenRoot: {
+    flex: 1,
+    backgroundColor: '#F5F8FF',
   },
-  screenContent: {
+  topWaveBackdrop: {
+    position: 'absolute',
+    top: -40,
+    left: -30,
+    right: -30,
+    height: 240,
+    borderBottomLeftRadius: 120,
+    borderBottomRightRadius: 120,
+    backgroundColor: '#EAF2FF',
+  },
+  maxWidthFrame: {
+    flex: 1,
     width: '100%',
-  },
-  contentWrapper: {
-    width: '100%',
-    maxWidth: 430,
+    maxWidth: 460,
     alignSelf: 'center',
   },
-  loadingContainer: {
+  scrollView: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingBottom: 20,
+  },
+  scrollContentCentered: {
+    flexGrow: 1,
+  },
+  onlineBody: {
+    paddingHorizontal: 16,
+    gap: 14,
+  },
+  offlineWrapper: {
+    flex: 1,
+  },
+  offlineBannerContainer: {
+    paddingHorizontal: 16,
+    paddingTop: 4,
+  },
+  sessionLoadingContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  loadingText: {
+  sessionLoadingText: {
     marginTop: 12,
     fontSize: 13,
     color: '#64748B',
     includeFontPadding: false,
   },
-  hero: {
-    width: '100%',
-    backgroundColor: '#DCEBFF',
-  },
-  bannerFrame: {
-    position: 'relative',
-    width: '100%',
-    backgroundColor: '#DCEBFF',
-    overflow: 'hidden',
-  },
-  bannerImage: {
-    width: '100%',
-    height: '100%',
-  },
-  brandLogo: {
-    width: 195,
-    minWidth: 170,
-    maxWidth: 200,
-    height: 99,
-    marginBottom: 0,
-    marginTop: 0,
-    padding: 0,
-    margin: 0,
-  },
-  heroCopy: {
-    position: 'absolute',
-    left: 49,
-    bottom: '45%',
-    maxWidth: 220,
-  },
-  roleBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: 'rgba(235, 243, 255, 0.94)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 10,
-    marginBottom: 4,
-  },
-  roleBadgeDot: {
-    width: 5,
-    height: 5,
-    borderRadius: 2.5,
-    backgroundColor: '#16A34A',
-    marginRight: 5,
-  },
-  roleBadgeText: {
-    fontSize: 9,
-    fontWeight: '700',
-    color: '#15803D',
-    letterSpacing: 0.6,
-    includeFontPadding: false,
-  },
-  heading: {
-    fontSize: 22,
-    lineHeight: 26,
-    fontWeight: '700',
-    color: '#0F172A',
-    textAlign: 'left',
-    marginBottom: 3,
-    includeFontPadding: false,
-  },
-  subheading: {
-    maxWidth: 220,
-    fontSize: 12,
-    lineHeight: 16,
-    color: '#475569',
-    textAlign: 'left',
-    includeFontPadding: false,
-  },
-  card: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 40,
-    marginHorizontal: 16,
-    marginTop: -50,
-    paddingHorizontal: 26,
-    paddingTop: 30,
-    paddingBottom: 35,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: '#ffffffff',
-    shadowColor: '#6b84bdff',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.1,
-    shadowRadius: 10,
-    elevation: 100,
-    zIndex: 2,
-  },
-  sectionTitle: {
-    fontSize: 14,
-    lineHeight: 18,
-    fontWeight: '700',
-    color: '#0F172A',
-    marginBottom: 16,
-    includeFontPadding: false,
-  },
-  infoRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 11,
-    borderBottomWidth: 1,
-    borderBottomColor: '#F1F5F9',
-  },
-  infoRowLast: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 11,
-    marginBottom: 24,
-  },
-  infoLabel: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#64748B',
-    includeFontPadding: false,
-  },
-  infoValue: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#0F172A',
-    includeFontPadding: false,
-  },
-  statusPill: {
-    backgroundColor: '#EFF6FF',
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: '#DBEAFE',
-  },
-  statusPillText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#2563EB',
-    includeFontPadding: false,
-  },
-  logoutButton: {
-    flexDirection: 'row',
-    backgroundColor: '#DC2626',
-    borderRadius: 10,
-    height: 46,
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: 46,
-    shadowColor: '#DC2626',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.22,
-    shadowRadius: 6,
-    elevation: 3,
-  },
-  logoutButtonPressed: {
-    backgroundColor: '#B91C1C',
-    transform: [{ scale: 0.99 }],
-  },
-  logoutButtonDisabled: {
-    opacity: 0.7,
-  },
-  logoutButtonText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '700',
-    textAlign: 'center',
-    includeFontPadding: false,
-    marginRight: 8,
-  },
-  footerText: {
-    fontSize: 10,
-    lineHeight: 14,
-    color: '#94A3B8',
-    textAlign: 'center',
-    marginTop: 20,
-    marginBottom: 10,
-    includeFontPadding: false,
-    fontFamily: 'sans-serif',
-  },
-  arrowIcon: {
-    width: 14,
-    height: 12,
-    justifyContent: 'center',
-  },
-  arrowLine: {
-    width: 12,
-    height: 1.8,
-    borderRadius: 0.9,
-    backgroundColor: '#FFFFFF',
-  },
-  arrowHeadTop: {
-    position: 'absolute',
-    right: 0,
-    top: 1.5,
-    width: 6,
-    height: 1.8,
-    borderRadius: 0.9,
-    backgroundColor: '#FFFFFF',
-    transform: [{ rotate: '45deg' }],
-  },
-  arrowHeadBottom: {
-    position: 'absolute',
-    right: 0,
-    bottom: 1.5,
-    width: 6,
-    height: 1.8,
-    borderRadius: 0.9,
-    backgroundColor: '#FFFFFF',
-    transform: [{ rotate: '-45deg' }],
-  },
 });
-
