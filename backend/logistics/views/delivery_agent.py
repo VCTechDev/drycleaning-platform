@@ -1,3 +1,4 @@
+import logging
 import secrets
 from datetime import timedelta
 
@@ -9,6 +10,8 @@ from django.core.mail import send_mail
 from django.db import OperationalError, transaction
 from django.http import Http404
 from django.utils import timezone
+
+from config.email import deliver_email
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -30,6 +33,8 @@ from logistics.serializers.delivery_agent import (
 )
 from orders.models import Order
 from users.permissions import IsDeliveryAgent
+
+logger = logging.getLogger("logistics.delivery_agent")
 
 OTP_VALIDITY_MINUTES = 15
 OTP_RESEND_COOLDOWN_SECONDS = 60
@@ -356,6 +361,16 @@ class DeliveryAgentTaskViewSet(viewsets.ReadOnlyModelViewSet):
                         )
                     })
 
+                customer_email = (
+                    order.customer.email.strip()
+                    if (order.customer and order.customer.email)
+                    else ""
+                )
+                if not customer_email:
+                    raise ValidationError({
+                        "detail": "Customer does not have a registered email address for OTP delivery."
+                    })
+
                 now = timezone.now()
 
                 active_otp = (
@@ -424,24 +439,33 @@ class DeliveryAgentTaskViewSet(viewsets.ReadOnlyModelViewSet):
                     f"OTP generated, expires in {OTP_VALIDITY_MINUTES} minutes.",
                 )
 
-                customer_email = order.customer.email if order.customer else None
-                if customer_email:
-                    try:
-                        send_mail(
-                            subject=f"VeeCleen Delivery Code for Order #{order.order_number}",
-                            message=(
-                                f"Hello {order.customer.first_name or order.customer.username},\n\n"
-                                f"Your delivery agent has arrived with your cleaned garments.\n"
-                                f"Your 6-digit delivery verification code is: {raw_code}\n\n"
-                                f"This code expires in {OTP_VALIDITY_MINUTES} minutes. Share it with your delivery agent to receive your order.\n\n"
-                                "Thank you for choosing VeeCleen!"
-                            ),
-                            from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@veecleen.local"),
-                            recipient_list=[customer_email],
-                            fail_silently=False,
-                        )
-                    except Exception:
-                        pass
+                try:
+                    sent_count = deliver_email(
+                        subject=f"VeeCleen Delivery Code for Order #{order.order_number}",
+                        message=(
+                            f"Hello {order.customer.first_name or order.customer.username},\n\n"
+                            f"Your delivery agent has arrived with your cleaned garments.\n"
+                            f"Your 6-digit delivery verification code is: {raw_code}\n\n"
+                            f"This code expires in {OTP_VALIDITY_MINUTES} minutes. Share it with your delivery agent to receive your order.\n\n"
+                            "Thank you for choosing VeeCleen!"
+                        ),
+                        recipient_list=[customer_email],
+                        from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@veecleen.local"),
+                        purpose="delivery_verification_otp",
+                        send_mail_fn=send_mail,
+                    )
+                    if sent_count != 1:
+                        raise RuntimeError("Email delivery returned zero sent messages.")
+                except Exception:
+                    logger.error(
+                        "Customer delivery OTP email delivery failed for task %s",
+                        task.pk,
+                    )
+                    transaction.set_rollback(True)
+                    return Response(
+                        {"detail": "Unable to deliver verification code right now. Please try again."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
 
                 return Response(
                     {

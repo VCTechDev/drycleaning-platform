@@ -14,3 +14,4 @@ whitenoise==6.9.0
 gunicorn
 cloudinary
 django-cloudinary-storage
+django-anymail==15.3

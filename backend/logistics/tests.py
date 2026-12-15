@@ -3382,3 +3382,92 @@ class DeliveryAgentOTPAndFailureWorkflowTests(APITestCase):
         order.refresh_from_db()
         self.assertEqual(order.order_status, "delivered")
         self.assertEqual(DeliveryTask.objects.filter(order=order).count(), 1)
+
+    def test_request_otp_email_exception_returns_503_and_rolls_back_otp(self):
+        order = self.create_order(order_status="ready")
+        task = self.create_task(order, task_type="delivery", status="in_progress")
+
+        self.client.force_authenticate(user=self.agent_user)
+        with patch("logistics.views.delivery_agent.send_mail", side_effect=RuntimeError("Resend API error")), \
+             self.assertLogs("logistics.delivery_agent", level="ERROR") as log_ctx:
+            res = self.client.post(f"/api/delivery-agent/delivery-tasks/{task.id}/request-otp/")
+
+        self.assertEqual(res.status_code, 503)
+        self.assertIn("Unable to deliver verification code", res.data["detail"])
+        self.assertFalse(DeliveryVerificationOTP.objects.filter(task=task).exists())
+        self.assertFalse(DeliveryOTPAuditLog.objects.filter(task=task).exists())
+        joined_logs = "\n".join(log_ctx.output)
+        self.assertIn(f"task {task.pk}", joined_logs)
+
+        # Agent can retry immediately without being trapped in a 60s cooldown
+        res_retry = self.client.post(f"/api/delivery-agent/delivery-tasks/{task.id}/request-otp/")
+        self.assertEqual(res_retry.status_code, 200, res_retry.data)
+        self.assertTrue(DeliveryVerificationOTP.objects.filter(task=task, invalidated_at__isnull=True).exists())
+
+    def test_request_otp_zero_sent_count_returns_503_and_preserves_prior_otp(self):
+        order = self.create_order(order_status="ready")
+        task = self.create_task(order, task_type="delivery", status="in_progress")
+
+        self.client.force_authenticate(user=self.agent_user)
+        res_first = self.client.post(f"/api/delivery-agent/delivery-tasks/{task.id}/request-otp/")
+        self.assertEqual(res_first.status_code, 200)
+        first_otp = DeliveryVerificationOTP.objects.get(task=task)
+        first_otp.created_at = timezone.now() - timedelta(seconds=65)
+        first_otp.save(update_fields=["created_at"])
+
+        with patch("logistics.views.delivery_agent.send_mail", return_value=0):
+            res_fail = self.client.post(f"/api/delivery-agent/delivery-tasks/{task.id}/request-otp/")
+
+        self.assertEqual(res_fail.status_code, 503)
+        first_otp.refresh_from_db()
+        self.assertIsNone(first_otp.invalidated_at)
+        self.assertEqual(DeliveryVerificationOTP.objects.filter(task=task).count(), 1)
+
+    def test_request_otp_without_customer_email_returns_400(self):
+        self.customer.email = ""
+        self.customer.save(update_fields=["email"])
+        order = self.create_order(order_status="ready")
+        task = self.create_task(order, task_type="delivery", status="in_progress")
+
+        self.client.force_authenticate(user=self.agent_user)
+        res = self.client.post(f"/api/delivery-agent/delivery-tasks/{task.id}/request-otp/")
+        self.assertEqual(res.status_code, 400)
+        self.assertFalse(DeliveryVerificationOTP.objects.filter(task=task).exists())
+        self.assertEqual(len(mail.outbox), 0)
+
+    @override_settings(
+        EMAIL_TEST_MODE=True,
+        EMAIL_TEST_RECIPIENT="verified-tester@example.com",
+    )
+    def test_request_otp_respects_temporary_email_test_mode(self):
+        order = self.create_order(order_status="ready")
+        task = self.create_task(order, task_type="delivery", status="in_progress")
+
+        self.client.force_authenticate(user=self.agent_user)
+        with self.assertLogs("config.email", level="INFO") as log_ctx:
+            res = self.client.post(f"/api/delivery-agent/delivery-tasks/{task.id}/request-otp/")
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(len(mail.outbox), 1)
+        sent_msg = mail.outbox[0]
+        self.assertEqual(sent_msg.to, ["verified-tester@example.com"])
+        self.assertIn("customer_otp@example.com", sent_msg.subject)
+        self.assertIn("Intended recipient(s): customer_otp@example.com", sent_msg.body)
+
+        otp_match = re.search(r"\b\d{6}\b", sent_msg.body)
+        self.assertIsNotNone(otp_match)
+        otp = otp_match.group()
+
+        joined_logs = "\n".join(log_ctx.output)
+        self.assertIn("purpose=delivery_verification_otp", joined_logs)
+        self.assertIn("intended_recipient_count=1", joined_logs)
+        self.assertNotIn("customer_otp@example.com", joined_logs)
+        self.assertNotIn("verified-tester@example.com", joined_logs)
+        self.assertNotIn(otp, joined_logs)
+
+        res_comp = self.client.post(
+            f"/api/delivery-agent/delivery-tasks/{task.id}/complete/",
+            {"otp": otp},
+            format="json",
+        )
+        self.assertEqual(res_comp.status_code, 200, res_comp.data)

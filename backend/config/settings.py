@@ -68,6 +68,7 @@ INSTALLED_APPS = [
     "orders",
     "shops",
     "users",
+    "anymail",
     "corsheaders",
     "rest_framework",
     "rest_framework_simplejwt",
@@ -198,11 +199,10 @@ REST_FRAMEWORK = {
 }
 
 
-EMAIL_BACKEND = os.getenv(
-    "EMAIL_BACKEND",
+EMAIL_BACKEND = os.getenv("EMAIL_BACKEND") or (
     "django.core.mail.backends.console.EmailBackend"
     if DEBUG
-    else "django.core.mail.backends.smtp.EmailBackend",
+    else "anymail.backends.resend.EmailBackend"
 )
 EMAIL_HOST = os.getenv("EMAIL_HOST", "localhost")
 EMAIL_PORT = int(os.getenv("EMAIL_PORT", "25"))
@@ -211,10 +211,22 @@ EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "False").lower() == "true"
 EMAIL_USE_SSL = os.getenv("EMAIL_USE_SSL", "False").lower() == "true"
 EMAIL_TIMEOUT = int(os.getenv("EMAIL_TIMEOUT", "5"))
-DEFAULT_FROM_EMAIL = os.getenv(
-    "DEFAULT_FROM_EMAIL",
-    "no-reply@veeclen.local",
+DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL") or "no-reply@veeclen.local"
+
+# Resend HTTPS API backend configuration (django-anymail)
+ANYMAIL = {
+    "REQUESTS_TIMEOUT": EMAIL_TIMEOUT,
+}
+_resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
+if _resend_api_key:
+    ANYMAIL["RESEND_API_KEY"] = _resend_api_key
+
+# Explicit temporary email testing mode: routes outgoing emails to EMAIL_TEST_RECIPIENT
+# when enabled. Never redirects recipients when disabled.
+EMAIL_TEST_MODE = (
+    os.getenv("EMAIL_TEST_MODE", "False").strip().lower() in ("true", "1", "yes")
 )
+EMAIL_TEST_RECIPIENT = os.getenv("EMAIL_TEST_RECIPIENT", "").strip()
 
 
 CORS_ALLOWED_ORIGINS = [

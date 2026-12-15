@@ -41,6 +41,7 @@ from accounts.serializers import (
     VerifyOTPSerializer,
 )
 from accounts.serializers.auth import find_user_by_identifier
+from config.email import deliver_email
 from logistics.models import DeliveryAgent
 from users.phone import normalize_phone_number
 
@@ -174,12 +175,13 @@ class ForgotPasswordView(APIView):
         )
 
         try:
-            sent_count = send_mail(
+            sent_count = deliver_email(
                 subject="VeeCleen password reset code",
                 message=_password_reset_message(otp),
-                from_email=None,
                 recipient_list=[user.email],
-                fail_silently=False,
+                from_email=None,
+                purpose="password_reset",
+                send_mail_fn=send_mail,
             )
             if sent_count != 1:
                 raise RuntimeError("Password reset email was not sent.")
@@ -694,16 +696,17 @@ class DeliveryAgentLoginRequestOTPView(APIView):
                 if sent_count != 1:
                     raise RuntimeError("Console OTP delivery returned zero sent messages.")
             else:
-                sent_count = send_mail(
+                sent_count = deliver_email(
                     subject="Your VeeCleen Delivery Agent Login Code",
                     message=(
                         f"Your VeeCleen delivery agent login verification code is {raw_otp}. "
                         "It expires in 5 minutes.\n\n"
                         "If you did not request this login code, please contact your administrator."
                     ),
-                    from_email=None,
                     recipient_list=[agent.user.email],
-                    fail_silently=False,
+                    from_email=None,
+                    purpose="delivery_agent_login_otp",
+                    send_mail_fn=send_mail,
                 )
                 if sent_count != 1:
                     raise RuntimeError("Email delivery returned zero sent messages.")
@@ -1006,16 +1009,17 @@ class DeliveryAgentEmailVerificationRequestView(APIView):
                     if sent_count != 1:
                         raise RuntimeError("Console OTP delivery returned zero sent messages.")
                 else:
-                    sent_count = send_mail(
+                    sent_count = deliver_email(
                         subject="Verify your VeeCleen Delivery Agent Email",
                         message=(
                             f"Your VeeCleen delivery agent email verification code is {raw_otp}. "
                             "It expires in 10 minutes.\n\n"
                             "If you did not request this verification code, please contact your administrator."
                         ),
-                        from_email=None,
                         recipient_list=[email_to_send],
-                        fail_silently=False,
+                        from_email=None,
+                        purpose="delivery_agent_email_verification",
+                        send_mail_fn=send_mail,
                     )
                     if sent_count != 1:
                         raise RuntimeError("Email sending failed.")

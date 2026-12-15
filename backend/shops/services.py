@@ -10,6 +10,7 @@ from django.db import IntegrityError, transaction
 from django.db.models.functions import Lower, Trim
 from django.utils import timezone
 
+from config.email import deliver_email
 from shops.models import (
     Service,
     ServiceRequest,
@@ -184,12 +185,13 @@ def _deliver_application_notification(notification, subject, message):
     notification.save(update_fields=["attempts", "updated_at"])
 
     try:
-        sent = send_mail(
+        sent = deliver_email(
             subject=subject,
             message=message,
-            from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[notification.recipient_email],
-            fail_silently=False,
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            purpose="shop_application_notification",
+            send_mail_fn=send_mail,
         )
         if sent != 1:
             raise RuntimeError("Email was not sent.")
