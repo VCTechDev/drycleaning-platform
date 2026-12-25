@@ -4,23 +4,38 @@ VeeCleen is a multi-vendor dry-cleaning marketplace that connects customers with
 
 Customers can discover nearby shops, browse the services offered by each shop, place pickup orders, track their orders, and manage their account from a single platform.
 
-The project is being developed as a full-stack web application using Django REST Framework and React.
+The project is being developed as a full-stack platform with a Django REST Framework backend, a React web frontend, and an Expo React Native Delivery Agent mobile application.
 
 ---
 
 ## Project Status
 
-### Customer MVP — Completed
+**Current branch:** `fix/frontend-bugs` (latest commit: `c109154`)  
+**Current phase:** Customer UI fixes completed and verified; **next phase is Shop Admin frontend bug fixing.**
 
-The complete customer-facing MVP has been implemented and merged into the `main` branch.
+> **Status Note:** Individual modules are at different stages of implementation, testing, and deployment. Not every module is production-ready yet; the Delivery Agent mobile application, Shop Admin frontend bug fixes, automated frontend tests, and broader production hardening remain ongoing.
 
-### Platform Admin MVP — Completed
+### Customer MVP & UI Fixes — Implemented & Verified
 
-The Platform Admin MVP has been implemented and merged into the `main` branch. It provides authenticated Platform Admin monitoring and workflow tools for the marketplace.
+The customer-facing MVP has been implemented and merged into `main`. Subsequent customer navigation, profile dropdown, login redirect, and global scroll restoration fixes are implemented and committed on `fix/frontend-bugs` (`c109154`).
 
-Shop administration, pickup/delivery operations, and production hardening remain in development.
+### Platform Admin MVP — Implemented & Merged
 
-The next major implementation area is Shop Admin; the roadmap milestone numbering is preserved below even though Platform Admin was completed first.
+The Platform Admin MVP has been implemented and merged into `main`. It provides authenticated Platform Admin monitoring and workflow tools for the marketplace.
+
+### Shop Admin MVP — Implemented (Bug Fixing Next)
+
+The Shop Admin module has been implemented across frontend and backend, including shop profile and operating hours management, operational status control, service catalog configuration, service request proposals, order lifecycle management (acceptance, rejection with reasons, processing, ready), delivery agent management, and pickup/delivery task assignment.
+
+Previously, Shop Admin frontend workflows were manually verified and 110 relevant backend Django tests passed across `shops`, `orders`, and `logistics`. Additional Shop Admin frontend bug fixing is the next active development phase.
+
+### Production Email (Resend) — Deployed & Partially Verified in Production
+
+Transactional HTTPS email delivery via Resend (`django-anymail==15.3`, commit `fbccb57`) is implemented and deployed on Render. **Forgot Password OTP, OTP verification, password reset, and subsequent login have been successfully tested in production.** Live production verification of other email flows (delivery-agent login/email-verification OTP, customer delivery OTP, and shop application notifications) is not yet recorded here.
+
+### Delivery Agent Mobile App — In Development
+
+An Expo React Native mobile application exists under `mobile/delivery-agent/` with OTP onboarding/authentication screens and a home dashboard UI (commits `424929d`, `1261746`), supported by backend endpoints for delivery-agent OTP auth, availability, and task transitions. End-to-end mobile execution workflows and production verification remain in development.
 
 ---
 
@@ -68,6 +83,13 @@ Manage Profile
 * View order status history
 * View historical order item information
 * View and update customer profile
+* Customer login redirects to `/customer` (committed in `c109154`)
+* Simplified customer navbar (`Shops` retained; `Services` removed from navbar while preserving service browsing inside shop pages)
+* `How It Works` navigation works from both Customer Home and other customer pages (`/customer#how-it-works`)
+* Customer navbar profile dropdown displays actual customer name and email via `GET /api/profile/` with immediate sync after profile updates
+* Profile dropdown disabled on `/customer/profile` (icon remains visible), closes on outside click, `Escape`, navbar item clicks, and route changes
+* Mobile customer navigation drawer closes automatically after selecting an item
+* Global scroll restoration on route changes (`PUSH`/`REPLACE`) with hash navigation and native browser Back/Forward (`POP`) preservation
 * Responsive mobile-first interface
 
 ---
@@ -108,15 +130,69 @@ This allows historical orders to remain consistent even if a shop later changes 
 
 ---
 
+## Shop Admin MVP
+
+The Shop Admin module provides shop owners and operators with an authenticated dashboard and operational workspace.
+
+The Shop Admin flow is:
+
+```text
+Shop Admin Login
+  ↓
+Dashboard (Live KPI Metrics & Operational Switch)
+  ↓
+Orders Management (Search, Filter, Order Detail Inspection)
+  ↓
+Order Workflow (Accept / Reject with Reason)
+  ↓
+Processing & Ready Transitions (Automated Delivery Task Creation)
+  ↓
+Delivery Fleet Management (Register Drivers & Shift Hours)
+  ↓
+Delivery Task Dispatch (Assign, Schedule, Unassign Drivers)
+  ↓
+Shop Profile & Service Catalog (Pricing, Turnaround Times, Proposals)
+```
+
+### Shop Admin Features
+
+* **Authentication & Role Protection:** Dedicated `/shop-admin/*` routes protected by JWT authentication and the `shop_admin` role guard, supported by desktop sidebar navigation and mobile drawer navigation.
+* **Dashboard & KPI Analytics:** Real-time visibility into key operational metrics:
+  * Orders Awaiting Action (`placed`)
+  * In Cleaning / Processing (`picked_up` + `processing`)
+  * Ready for Delivery (`ready`)
+  * Active Shop Offerings count
+  * Quick-access recent orders feed
+* **Operational Status Control:** Instant toggle to open or close the shop. Opening requires prior platform approval and at least one active service. Automatic closure invariants close the shop if approval is revoked or if all active services are deactivated.
+* **Shop Profile & Operating Hours:** Complete control over shop description, contact details, address, Kerala district selection, opening and closing time validation (`opening_time < closing_time`), and multipart shop-front image upload (format and 5MB size limits enforced).
+* **Admin Account Settings:** Self-scoped account management for first name, last name, email (with uniqueness verification), and phone number.
+* **Service Catalog Management:** Add, edit, and configure shop offerings mapped to active platform services and garment types. Custom pricing (greater than zero) and turnaround estimates (minimum 1 day) are validated. Permanent deletion is blocked (`HTTP 405 Method Not Allowed`); deactivation is enforced instead.
+* **Service Proposals (Requests):** Submit new service proposals to platform administrators with names, descriptions, and reference image uploads, with tracking across `pending`, `under_review`, `approved`, and `rejected` states.
+* **Order Management & Multi-Filter Search:** Server-paginated order list with 400ms debounced search (matching order number, customer name, email, and phone), status filters, payment status filters, and empty state handling.
+* **Order Detail & Garment Inspection:** Detailed order breakdown including customer contact details, pickup address, customer notes, snapshot garment information (preserving prices and garment images), and sequential status audit history.
+* **Order Acceptance & Rejection Workflow:**
+  * Accept orders directly from `placed` status; atomically creates an unassigned `pickup` task.
+  * Reject orders with a mandatory non-empty justification (max 500 characters); automatically cancels pending payments while safely preserving successful payments.
+* **Order Processing & Ready Lifecycle:**
+  * Strict prerequisite verification: an order cannot enter `processing` until garments have physically been `picked_up` by a delivery agent.
+  * Transition from `processing` to `ready` atomically generates an unassigned `delivery` task.
+* **Delivery Agent Fleet Management:** Register shop-assigned delivery drivers with unique sequential IDs (`VC-AGT-XXXXX`), normalized phone numbers, and unusable passwords (authentication is passwordless via OTP). Manage driver shift hours and active/inactive status.
+* **Delivery Task Dispatch & Scheduling:** Inspect pickup and delivery tasks, assign or reassign available active drivers, schedule pickup/delivery times, and unassign tasks. Concurrency conflicts are protected via database row locking (`select_for_update`), returning `HTTP 409 Conflict` on contention.
+
+---
+
 ## Technology Stack
 
 ### Backend
 
 * Python
-* Django
+* Django (`6.0.5`)
 * Django REST Framework
 * Django REST Framework Simple JWT
 * PostgreSQL
+* WhiteNoise & Gunicorn
+* `django-anymail` (`15.3`, Resend HTTPS API)
+* Cloudinary (`cloudinary`, `django-cloudinary-storage`)
 
 ### Frontend
 
@@ -124,9 +200,25 @@ This allows historical orders to remain consistent even if a shop later changes 
 * TypeScript
 * Vite
 * React Router
+* TanStack Query
+* Zustand
 * Axios
 * Tailwind CSS
 * Lucide React
+
+### Mobile (Delivery Agent — In Development)
+
+* Expo / React Native
+* Expo Router
+* TypeScript
+
+### Deployment & Cloud Services
+
+* **Frontend Hosting:** Vercel
+* **Backend Hosting:** Render
+* **Database:** Neon (PostgreSQL)
+* **Media Storage:** Cloudinary
+* **Transactional Email:** Resend (HTTPS API)
 
 ---
 
@@ -149,14 +241,29 @@ drycleaning-platform/
 │   ├── public/
 │   ├── src/
 │   │   ├── components/
+│   │   ├── hooks/
 │   │   ├── layouts/
+│   │   ├── lib/
 │   │   ├── pages/
 │   │   ├── routes/
 │   │   ├── services/
-│   │   └── lib/
+│   │   ├── stores/
+│   │   ├── types/
+│   │   └── main.tsx
 │   ├── package.json
 │   └── vite.config.ts
 │
+├── mobile/
+│   └── delivery-agent/
+│       ├── src/
+│       │   ├── app/
+│       │   ├── components/
+│       │   ├── context/
+│       │   ├── services/
+│       │   └── types/
+│       └── package.json
+│
+├── PROJECT_PROGRESS.md
 └── README.md
 ```
 
@@ -208,9 +315,21 @@ Handles:
 
 ### Logistics
 
-Contains the domain models required for pickup and delivery operations.
+Contains the domain models, Shop Admin management APIs, and Delivery Agent backend APIs for delivery personnel and tasks.
 
-Pickup/delivery APIs and frontend workflows are still under development.
+Shop Admin delivery agent registration, fleet management, and delivery task assignment/dispatch APIs are implemented with strict shop-level tenant isolation. Delivery Agent backend endpoints for availability (`GET`/`PATCH /api/delivery-agent/availability/`) and task lifecycle (`start`, `request-otp`, `complete`, `fail`) also exist. The separate Expo React Native Delivery Agent mobile application and full on-the-ground driver workflows remain under development.
+
+### Shop Admin
+
+The Shop Admin workspace includes:
+
+* Shop profile and operational status management
+* Shop service catalog configuration and custom pricing
+* Service request proposals and status tracking
+* Shop-scoped order management and status transitions
+* Atomic pickup and delivery task provisioning
+* Delivery agent fleet registration and shift management
+* Delivery task assignment, scheduling, and dispatch
 
 ### Platform Admin
 
@@ -237,11 +356,19 @@ The backend API is available under:
 
 ### Authentication
 
-| Method | Endpoint              | Description                      |
-| ------ | --------------------- | -------------------------------- |
-| POST   | `/api/token/`         | Obtain access and refresh tokens |
-| POST   | `/api/token/refresh/` | Refresh an access token          |
-| POST   | `/api/register/`      | Register a customer              |
+| Method | Endpoint                                         | Description                                                        |
+| ------ | ------------------------------------------------ | ------------------------------------------------------------------ |
+| POST   | `/api/token/`                                    | Obtain access and refresh tokens                                   |
+| POST   | `/api/token/refresh/`                            | Refresh an access token                                            |
+| POST   | `/api/register/`                                 | Register a customer                                                |
+| POST   | `/api/auth/forgot-password/`                     | Request password reset OTP email (tested in production via Resend) |
+| POST   | `/api/auth/verify-otp/`                          | Verify password reset OTP (tested in production)                   |
+| POST   | `/api/auth/reset-password/`                      | Reset password with verified token (tested in production)          |
+| POST   | `/api/auth/change-password/`                     | Change password for an authenticated user                          |
+| POST   | `/api/auth/delivery-agent/request-otp/`          | Request delivery-agent login OTP email                             |
+| POST   | `/api/auth/delivery-agent/verify-otp/`           | Verify delivery-agent login OTP and issue JWT pair                 |
+| POST   | `/api/auth/delivery-agent/verify-email/request/` | Request delivery-agent email verification OTP                      |
+| POST   | `/api/auth/delivery-agent/verify-email/confirm/` | Confirm delivery-agent email verification OTP                      |
 
 ### Customer Profile
 
@@ -305,6 +432,42 @@ Platform Admin endpoints require an authenticated user with the `platform_admin`
 The Platform Admin order analytics contract defines `total_orders` to include cancelled orders and `gross_order_value` to exclude cancelled orders. No commission, platform-profit, or platform-earnings calculation is exposed. The profile endpoint is self-scoped to `request.user`; it does not accept a user ID and only updates the permitted personal profile fields.
 
 The Platform Admin dashboard accepts an optional `days` query parameter for a 1–365 day trend range. Order filters include date presets, custom creation-date ranges, order status, payment status, and shop. User filters include search, role, and account status. Paginated list endpoints use the global page size of 10. Profile updates are limited to `first_name`, `last_name`, `email`, and `phone_number`; `username`, role, account status, permissions, and password are protected.
+
+### Shop Admin
+
+Shop Admin endpoints require an authenticated user with the `shop_admin` role. All queries, listings, and mutations are strictly tenant-isolated to the authenticated Shop Admin's approved shop (`request.user.shop`). Cross-shop requests return `404 Not Found` or `403 Forbidden`.
+
+| Method | Endpoint | Description |
+| ------ | -------- | ----------- |
+| GET | `/api/shop-admin/profile/` | Retrieve authenticated Shop Admin account profile and linked shop status |
+| PATCH | `/api/shop-admin/profile/` | Update authenticated Shop Admin account details (`first_name`, `last_name`, `email`, `phone_number`) |
+| GET | `/api/shop-admin/shop/` | Retrieve authenticated shop profile details, active services count, and operational state |
+| PATCH | `/api/shop-admin/shop/` | Update shop details, address, operating hours, and shop image (multipart `FormData`) |
+| POST | `/api/shop-admin/shop/operational-status/` | Toggle shop open/closed; requires shop approval and at least one active service |
+| GET | `/api/shop-admin/garment-types/` | List active platform garment types available for service mapping |
+| GET | `/api/shop-admin/services/` | List active platform services available for shop catalog mapping |
+| GET | `/api/shop-admin/shop-services/` | List configured shop services for the authenticated shop |
+| POST | `/api/shop-admin/shop-services/` | Configure a new service offering (validates positive price, turnaround days, active status, uniqueness) |
+| PATCH | `/api/shop-admin/shop-services/{id}/` | Update price, estimated days, or active status; deactivating last service auto-closes shop |
+| DELETE | `/api/shop-admin/shop-services/{id}/` | Hard delete is forbidden (`HTTP 405 Method Not Allowed`); deactivation is enforced |
+| GET | `/api/shop-admin/service-requests/` | List service requests submitted by the authenticated shop |
+| POST | `/api/shop-admin/service-requests/` | Submit a new service request proposal with optional reference image attachment |
+| GET | `/api/shop-admin/orders/` | List orders for the authenticated shop with search, status, and payment filters |
+| GET | `/api/shop-admin/orders/{id}/` | Retrieve full order details, snapshot garments, line totals, customer notes, timeline, and delivery tasks |
+| POST | `/api/shop-admin/orders/{id}/accept/` | Accept a `placed` order; atomically generates an unassigned `pickup` task |
+| POST | `/api/shop-admin/orders/{id}/reject/` | Reject a `placed` order with required non-empty reason; automatically cancels pending payment |
+| POST | `/api/shop-admin/orders/{id}/start-processing/` | Move order from `picked_up` to `processing`; physical pickup by agent is strictly enforced |
+| POST | `/api/shop-admin/orders/{id}/ready/` | Move order from `processing` to `ready`; atomically generates an unassigned `delivery` task |
+| GET | `/api/shop-admin/delivery-agents/` | List delivery agents registered for the shop with active/online status filters |
+| GET | `/api/shop-admin/delivery-agents/{id}/` | Retrieve delivery agent details and shift hours |
+| POST | `/api/shop-admin/delivery-agents/` | Register a new delivery agent (allocates sequential `VC-AGT-XXXXX` ID, normalized phone, unusable password) |
+| PATCH | `/api/shop-admin/delivery-agents/{id}/` | Update delivery agent shift hours, active status, name, or phone |
+| GET | `/api/shop-admin/delivery-tasks/` | List pickup and delivery tasks for the authenticated shop with multi-status filters |
+| GET | `/api/shop-admin/delivery-tasks/{id}/` | Retrieve detailed delivery task information |
+| POST | `/api/shop-admin/delivery-tasks/{id}/assign/` | Assign/reassign an active driver and schedule time; protected with row locks (`HTTP 409 Conflict` on contention) |
+| POST | `/api/shop-admin/delivery-tasks/{id}/unassign/` | Unassign driver from task; reverts pickup orders from `pickup_scheduled` to `accepted` |
+
+Order mutations use database transaction locks (`select_for_update`) to eliminate race conditions. The rejection workflow requires a non-blank justification string (maximum 500 characters). Hard deletion of services is blocked at the ViewSet layer; soft-deactivation guarantees historical order and snapshot integrity. Permanent terminal states (`delivered`, `cancelled`, `rejected`) cannot transition to any other status.
 
 ---
 
@@ -393,21 +556,30 @@ The backend reads these environment variables from `backend/.env` or the process
 | `DJANGO_SECRET_KEY` | Django secret key; the development fallback must not be used in real deployments |
 | `DJANGO_DEBUG` | Enables Django debug mode when set to `true` |
 | `DJANGO_ALLOWED_HOSTS` | Comma-separated allowed hostnames |
+| `DATABASE_URL` | PostgreSQL connection URL (used in production/Neon via `dj-database-url`; takes precedence over `DB_*`) |
 | `DB_ENGINE` | Django database engine; defaults to PostgreSQL |
 | `DB_NAME` | Database name |
 | `DB_USER` | Database user |
 | `DB_PASSWORD` | Database password |
 | `DB_HOST` | Database host |
 | `DB_PORT` | Database port; defaults to `5432` |
-| `EMAIL_BACKEND` | Django email backend |
-| `EMAIL_HOST` | SMTP host |
-| `EMAIL_PORT` | SMTP port |
-| `EMAIL_HOST_USER` | SMTP username |
-| `EMAIL_HOST_PASSWORD` | SMTP password |
-| `EMAIL_USE_TLS` | Enables SMTP TLS when set to `true` |
-| `EMAIL_USE_SSL` | Enables SMTP SSL when set to `true` |
+| `EMAIL_BACKEND` | Optional override; defaults to console when `DEBUG=True` and `anymail.backends.resend.EmailBackend` when `DEBUG=False` |
+| `RESEND_API_KEY` | Resend HTTPS API key used by `django-anymail` |
+| `EMAIL_TIMEOUT` | Email API/SMTP request timeout in seconds; defaults to `5` |
+| `EMAIL_TEST_MODE` | When `true`, routes outgoing emails to `EMAIL_TEST_RECIPIENT` with redacted server logs; defaults to `False` |
+| `EMAIL_TEST_RECIPIENT` | Verified test recipient email required when `EMAIL_TEST_MODE=True` |
+| `EMAIL_HOST` | SMTP host (legacy/local override only) |
+| `EMAIL_PORT` | SMTP port (legacy/local override only) |
+| `EMAIL_HOST_USER` | SMTP username (legacy/local override only) |
+| `EMAIL_HOST_PASSWORD` | SMTP password (legacy/local override only) |
+| `EMAIL_USE_TLS` | Enables SMTP TLS when set to `true` (legacy/local override only) |
+| `EMAIL_USE_SSL` | Enables SMTP SSL when set to `true` (legacy/local override only) |
 | `DEFAULT_FROM_EMAIL` | Default sender address |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated frontend origins allowed by CORS |
+| `CSRF_TRUSTED_ORIGINS` | Comma-separated trusted origins for CSRF |
+| `CLOUDINARY_CLOUD_NAME` | Cloudinary cloud name; enables Cloudinary media storage when set |
+| `CLOUDINARY_API_KEY` | Cloudinary API key |
+| `CLOUDINARY_API_SECRET` | Cloudinary API secret |
 
 The configured Django timezone is `UTC`, and the global Django REST Framework page size is 10.
 
@@ -468,7 +640,9 @@ npm run lint
 npm run preview
 ```
 
-### Backend Tests
+### Testing & Verification Results
+
+#### Backend Automated Tests & Production Email Verification
 
 From the `backend` directory:
 
@@ -476,13 +650,29 @@ From the `backend` directory:
 python manage.py test
 ```
 
-Previously observed verification results, not newly executed as part of this documentation update:
+Recorded verification results:
 
-* Backend test suite: 79 tests passed for the implemented test cases.
-* Frontend production build: passed.
-* Frontend lint: has an existing error in `frontend/src/components/ui/button.tsx` and warnings in `frontend/src/pages/customer/PickupDetails.tsx`.
+* **Shop Admin audit (previously run):** **110 relevant tests passed** across `shops` (46 tests), `orders` Shop Admin workflow (15 tests), and `logistics` delivery agent & task management (49 tests) with zero failures.
+* **Resend email integration (`fbccb57`):** Automated mocked/local tests cover Resend HTTPS API calls, temporary test-mode routing, fail-closed checks, log redaction, and customer delivery OTP failure rollback (`backend/accounts/test_email_resend.py` and `backend/logistics/tests.py`). In earlier runs before commit `fbccb57`, **264 tests passed** across `accounts`, `logistics.tests.DeliveryAgentOTPAndFailureWorkflowTests`, and `shops.test_platform_admin`.
+* **Production email verification:** On the deployed environment, **Forgot Password OTP, OTP verification, password reset, and subsequent login** were successfully tested end-to-end via Resend. Other email flows have not yet been recorded as verified in production.
+* **Database isolation & security invariants:** Multi-tenant scoping, cross-shop mutation blocks, unapproved shop barriers, order state machine rules, unusable passwords for delivery agents, and task assignment locks are enforced and covered by backend tests.
 
-These previously observed results do not claim comprehensive endpoint, invalid-input, frontend automated-test, or security coverage.
+#### Frontend Verification & Build
+
+From the `frontend` directory:
+
+```bash
+npm run build
+npm run lint
+```
+
+Recorded verification results:
+
+* **Customer UI fixes (`c109154`):** Implemented, manually verified, and committed on `fix/frontend-bugs`. TypeScript/Vite production build (`tsc -b && vite build`) and targeted ESLint checks on the modified files passed with zero errors.
+* **Shop Admin manual verification (previously run):** Shop Admin frontend workflows were manually verified earlier; additional **Shop Admin frontend bug fixing** is the next planned phase.
+* **Production build (last verified at `c109154`):** Passed cleanly (`tsc -b && vite build`) with zero TypeScript errors (non-blocking Vite chunk-size warning above 500 kB remains).
+* **Full-repo ESLint:** Previously recorded zero errors and 3 non-blocking warnings in `frontend/src/pages/customer/PickupDetails.tsx` (not re-run across the entire repo during the latest documentation update).
+* **Future quality improvement:** The frontend application currently lacks an automated component or end-to-end (E2E) testing framework (such as Vitest, Jest, Cypress, or Playwright). Adding automated frontend test suites is planned as a future improvement.
 
 ---
 
@@ -518,38 +708,29 @@ Completed feature branches are removed after their changes have been merged.
 
 ## Current Progress
 
-### Completed
+### Completed (Implemented & Verified)
 
-* Customer authentication
-* Customer home page
-* Shop discovery
-* Shop search and filtering
-* Shop details
-* Service selection
-* Pickup details
-* Customer order creation
-* Customer order list
-* Order details
-* Order tracking
-* Customer profile
-* Customer frontend MVP
-* Platform Admin dashboard
-* Platform Admin shop application management
-* Platform Admin shop monitoring
-* Platform Admin service management
-* Platform Admin service request management
-* Platform Admin order monitoring and analytics
-* Platform Admin user monitoring
-* Platform Admin profile management
+* Customer authentication, registration, and login redirect to `/customer` (`c109154`)
+* Customer home page, shop discovery, search/filtering, shop details, and service selection
+* Pickup details, customer order creation, order list, order details, order tracking, and profile management
+* Customer UI & navigation fixes (`c109154` on `fix/frontend-bugs`): navbar simplified (`Services` removed from navbar; `Shops` retained), `How It Works` cross-page anchor navigation, real customer name/email in dropdown with instant sync on profile update, dropdown close/route-guard behaviour (outside click, `Escape`, disabled on `/customer/profile`), mobile drawer auto-close, and global scroll restoration (`ScrollToTop.tsx`)
+* Platform Admin MVP (dashboard, shop applications, shops, services, service requests, orders/analytics, users, profile)
+* Shop Admin MVP implementation (authentication, dashboard KPIs, shop profile & hours, operational status toggle, service catalog, service requests, orders & lifecycle transitions, delivery agent fleet management, task assignment & dispatch with row locking)
+* Backend deployment preparation (`d11f189`, `0251b61`, `e3c0ac5`), Cloudinary media storage configuration (`9a45057`), and Resend HTTPS email delivery integration (`fbccb57`)
 
-### Planned / In Development
+### Deployed & Tested in Production
 
-* Shop Admin workflow
-* Shop order management
-* Shop service management
-* Pickup and delivery workflow
-* Delivery Agent workflow
-* Additional testing and production hardening
+* Backend deployed on Render with PostgreSQL (Neon) and Cloudinary configuration; frontend deployed on Vercel
+* Resend email integration deployed on Render
+* Forgot Password OTP, OTP verification, password reset, and subsequent login successfully tested in production
+
+### In Progress / Pending
+
+* **Next phase:** Shop Admin frontend bug fixing
+* Delivery Agent Expo React Native mobile application (onboarding/OTP screens and home dashboard UI implemented in `mobile/delivery-agent/`; full mobile execution workflows and production verification pending)
+* Production verification of remaining email flows (delivery-agent login/email verification OTP, customer delivery OTP, shop application notifications)
+* Automated frontend component and end-to-end (E2E) test suite
+* Broader end-to-end testing, deployment confirmation of `c109154`, and production hardening
 
 ---
 

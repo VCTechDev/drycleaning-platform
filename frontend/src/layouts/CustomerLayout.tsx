@@ -1,4 +1,5 @@
-import { Outlet, NavLink, useNavigate } from "react-router-dom";
+import { Outlet, NavLink, useLocation, useNavigate } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { UserRound, LogOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,15 +10,112 @@ import {
     SheetTrigger,
 } from "@/components/ui/sheet";
 import { useAuth } from "../hooks/useAuth";
-import { useState } from "react";
+import {
+    customerProfileKeys,
+    useCustomerProfile,
+} from "../hooks/customer/useCustomerProfile";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 
 function CustomerLayout() {
 
     const [profileOpen, setProfileOpen] = useState(false);
+    const [mobileNavOpen, setMobileNavOpen] = useState(false);
+    const profileMenuRef = useRef<HTMLDivElement>(null);
     const navigate = useNavigate();
-    const { isAuthenticated, logout } = useAuth();
+    const location = useLocation();
+    const queryClient = useQueryClient();
+    const { isAuthenticated, user, role, logout } = useAuth();
+    const { data: customerProfile } = useCustomerProfile();
+
+    const routeKey = `${location.pathname}${location.search}${location.hash}`;
+    const isProfilePage =
+        location.pathname.replace(/\/+$/, "") === "/customer/profile";
+    const [lastRouteKey, setLastRouteKey] = useState(routeKey);
+
+    if (lastRouteKey !== routeKey) {
+        setLastRouteKey(routeKey);
+        if (profileOpen) {
+            setProfileOpen(false);
+        }
+    }
+
+    const isProfileDropdownOpen = profileOpen && !isProfilePage;
+
+    const closeProfile = () => setProfileOpen(false);
+
+    useEffect(() => {
+        if (!isProfileDropdownOpen) {
+            return;
+        }
+
+        const handlePointerDown = (event: PointerEvent) => {
+            if (
+                profileMenuRef.current &&
+                !profileMenuRef.current.contains(event.target as Node)
+            ) {
+                setProfileOpen(false);
+            }
+        };
+
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.key === "Escape") {
+                setProfileOpen(false);
+            }
+        };
+
+        document.addEventListener("pointerdown", handlePointerDown);
+        document.addEventListener("keydown", handleKeyDown);
+
+        return () => {
+            document.removeEventListener("pointerdown", handlePointerDown);
+            document.removeEventListener("keydown", handleKeyDown);
+        };
+    }, [isProfileDropdownOpen]);
+
+    const activeCustomerProfile =
+        role === "customer" ? customerProfile : undefined;
+
+    const displayName =
+        [activeCustomerProfile?.first_name, activeCustomerProfile?.last_name]
+            .map((part) => part?.trim())
+            .filter(Boolean)
+            .join(" ") ||
+        activeCustomerProfile?.username?.trim() ||
+        user?.username?.trim() ||
+        "Customer";
+
+    const displayEmail =
+        activeCustomerProfile?.email?.trim() ||
+        user?.email?.trim() ||
+        "VeeCleen Customer";
+
+    const closeMobileNav = () => setMobileNavOpen(false);
+
+    const handleHowItWorksClick = (event: MouseEvent<HTMLAnchorElement>) => {
+        closeProfile();
+        const wasMobileOpen = mobileNavOpen;
+        setMobileNavOpen(false);
+
+        if (location.pathname === "/customer" && location.hash === "#how-it-works") {
+            event.preventDefault();
+            const scrollToSection = () => {
+                document
+                    .getElementById("how-it-works")
+                    ?.scrollIntoView({ behavior: "instant" });
+            };
+
+            if (wasMobileOpen) {
+                requestAnimationFrame(scrollToSection);
+            } else {
+                scrollToSection();
+            }
+        }
+    };
 
     const handleLogout = () => {
+        setProfileOpen(false);
+        setMobileNavOpen(false);
+        queryClient.removeQueries({ queryKey: customerProfileKeys.all });
         logout();
         navigate("/auth/login", { replace: true });
     };
@@ -37,6 +135,7 @@ function CustomerLayout() {
                     {/* Logo */}
                     <NavLink
                         to="/customer"
+                        onClick={closeProfile}
                         className="flex items-center"
                     >
                         <img
@@ -53,6 +152,7 @@ function CustomerLayout() {
                         <NavLink
                             to="/customer"
                             end
+                            onClick={closeProfile}
                             className={({ isActive }) =>
                                 `relative px-2 py-2 font-medium transition ${isActive
                                     ? "text-blue-600"
@@ -74,6 +174,7 @@ function CustomerLayout() {
 
                         <NavLink
                             to="/customer/shops"
+                            onClick={closeProfile}
                             className={({ isActive }) =>
                                 `px-2 py-2 font-medium transition ${isActive
                                     ? "text-blue-600"
@@ -86,15 +187,8 @@ function CustomerLayout() {
 
 
                         <NavLink
-                            to="/customer/shops"
-                            className="px-2 py-2 font-medium text-slate-700 transition hover:text-blue-600"
-                        >
-                            Services
-                        </NavLink>
-
-
-                        <NavLink
-                            to="/customer"
+                            to="/customer#how-it-works"
+                            onClick={handleHowItWorksClick}
                             className="px-2 py-2 font-medium text-slate-700 transition hover:text-blue-600"
                         >
                             How It Works
@@ -103,6 +197,7 @@ function CustomerLayout() {
 
                         <NavLink
                             to="/customer/orders"
+                            onClick={closeProfile}
                             className={({ isActive }) =>
                                 `px-2 py-2 font-medium transition ${isActive
                                     ? "text-blue-600"
@@ -117,7 +212,7 @@ function CustomerLayout() {
 
 
                     {/* ================= DESKTOP PROFILE ================= */}
-                    <div className="relative hidden md:block">
+                    <div ref={profileMenuRef} className="relative hidden md:block">
 
                         {!isAuthenticated ? (
 
@@ -140,9 +235,27 @@ function CustomerLayout() {
                                 {/* Profile Icon */}
                                 <button
                                     type="button"
-                                    onClick={() => setProfileOpen((open) => !open)}
+                                    onClick={() => {
+                                        if (isProfilePage) {
+                                            setProfileOpen(false);
+                                            return;
+                                        }
+                                        setProfileOpen((open) => !open);
+                                    }}
                                     title="Profile"
-                                    aria-label="Open profile menu"
+                                    aria-label={
+                                        isProfilePage
+                                            ? "Profile"
+                                            : "Open profile menu"
+                                    }
+                                    aria-haspopup={
+                                        isProfilePage ? undefined : "menu"
+                                    }
+                                    aria-expanded={
+                                        isProfilePage
+                                            ? undefined
+                                            : isProfileDropdownOpen
+                                    }
                                     className="flex h-14 w-14 items-center justify-center rounded-full bg-blue-50 text-blue-600 transition hover:bg-blue-100"
                                 >
                                     <UserRound
@@ -153,7 +266,7 @@ function CustomerLayout() {
 
 
                                 {/* Profile Dropdown */}
-                                {profileOpen && (
+                                {isProfileDropdownOpen && (
                                     <div className="absolute right-0 top-[68px] z-50 w-64 overflow-hidden rounded-2xl border border-slate-100 bg-white shadow-[0_12px_40px_rgba(15,23,42,0.12)]">
 
                                         {/* Customer Profile */}
@@ -170,12 +283,18 @@ function CustomerLayout() {
 
                                                 <div className="min-w-0">
 
-                                                    <p className="text-sm font-semibold text-slate-950">
-                                                        Customer
+                                                    <p
+                                                        className="truncate text-sm font-semibold text-slate-950"
+                                                        title={displayName}
+                                                    >
+                                                        {displayName}
                                                     </p>
 
-                                                    <p className="mt-0.5 text-xs text-slate-500">
-                                                        VeeCleen Customer
+                                                    <p
+                                                        className="mt-0.5 truncate text-xs text-slate-500"
+                                                        title={displayEmail}
+                                                    >
+                                                        {displayEmail}
                                                     </p>
 
                                                 </div>
@@ -188,7 +307,7 @@ function CustomerLayout() {
                                         <div className="p-2 pb-0">
                                             <NavLink
                                                 to="/customer/profile"
-                                                onClick={() => setProfileOpen(false)}
+                                                onClick={closeProfile}
                                                 className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-blue-50 hover:text-blue-600"
                                             >
                                                 <UserRound className="h-4 w-4" aria-hidden="true" />
@@ -240,7 +359,7 @@ function CustomerLayout() {
                         ) : (
 
                             /* Logged in → Navigation Menu */
-                            <Sheet>
+                            <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
 
                                 <SheetTrigger >
                                     <button
@@ -266,7 +385,7 @@ function CustomerLayout() {
 
                                     <nav className="mt-8 flex flex-col gap-2">
 
-                                        <NavLink to="/customer" end>
+                                        <NavLink to="/customer" end onClick={closeMobileNav}>
                                             {({ isActive }) => (
                                                 <Button
                                                     variant={isActive ? "secondary" : "ghost"}
@@ -278,7 +397,7 @@ function CustomerLayout() {
                                         </NavLink>
 
 
-                                        <NavLink to="/customer/shops">
+                                        <NavLink to="/customer/shops" onClick={closeMobileNav}>
                                             {({ isActive }) => (
                                                 <Button
                                                     variant={isActive ? "secondary" : "ghost"}
@@ -290,17 +409,10 @@ function CustomerLayout() {
                                         </NavLink>
 
 
-                                        <NavLink to="/customer/shops">
-                                            <Button
-                                                variant="ghost"
-                                                className="w-full justify-start"
-                                            >
-                                                Services
-                                            </Button>
-                                        </NavLink>
-
-
-                                        <NavLink to="/customer">
+                                        <NavLink
+                                            to="/customer#how-it-works"
+                                            onClick={handleHowItWorksClick}
+                                        >
                                             <Button
                                                 variant="ghost"
                                                 className="w-full justify-start"
@@ -310,7 +422,7 @@ function CustomerLayout() {
                                         </NavLink>
 
 
-                                        <NavLink to="/customer/orders">
+                                        <NavLink to="/customer/orders" onClick={closeMobileNav}>
                                             {({ isActive }) => (
                                                 <Button
                                                     variant={isActive ? "secondary" : "ghost"}
@@ -322,7 +434,7 @@ function CustomerLayout() {
                                         </NavLink>
 
 
-                                        <NavLink to="/customer/profile">
+                                        <NavLink to="/customer/profile" onClick={closeMobileNav}>
                                             <Button
                                                 variant="ghost"
                                                 className="w-full justify-start gap-2"
