@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
 import {
     CheckCircle2,
@@ -12,6 +13,8 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
+import { useAuth } from "../../hooks/useAuth";
+import { customerProfileKeys } from "../../hooks/customer/useCustomerProfile";
 import {
     getCustomerProfile,
     updateCustomerProfile,
@@ -100,6 +103,8 @@ function ProfileSkeleton() {
 }
 
 function Profile() {
+    const queryClient = useQueryClient();
+    const { user, updateAuthenticatedUser } = useAuth();
     const [profile, setProfile] = useState<CustomerProfile | null>(null);
     const [form, setForm] = useState<ProfileForm>(emptyForm);
     const [editing, setEditing] = useState(false);
@@ -202,6 +207,14 @@ function Profile() {
 
             setProfile(updatedProfile);
             setForm(toForm(updatedProfile));
+            queryClient.setQueryData(
+                customerProfileKeys.detail(user?.id),
+                updatedProfile
+            );
+            updateAuthenticatedUser({
+                username: updatedProfile.username,
+                email: updatedProfile.email,
+            });
             setEditing(false);
             setSuccess("Profile updated successfully.");
         } catch (profileError) {

@@ -44,7 +44,7 @@ function Login() {
             setSession(data);
 
             if (data.role === "customer") {
-                navigate("/customer/shops");
+                navigate("/customer");
             } else if (data.role === "platform_admin") {
                 navigate("/platform");
             } else if (data.role === "shop_admin") {
