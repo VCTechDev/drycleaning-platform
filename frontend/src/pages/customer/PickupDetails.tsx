@@ -1,6 +1,9 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { isAxiosError } from "axios";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
+    AlertCircle,
     ArrowLeft,
     ArrowRight,
     Check,
@@ -16,6 +19,209 @@ import { createOrder } from "../../services/orderService";
 import type { Shop } from "../../types/shop";
 import type { ShopService } from "../../types/shopService";
 
+const KERALA_DISTRICTS = [
+    "Thiruvananthapuram",
+    "Kollam",
+    "Pathanamthitta",
+    "Alappuzha",
+    "Kottayam",
+    "Idukki",
+    "Ernakulam",
+    "Thrissur",
+    "Palakkad",
+    "Malappuram",
+    "Kozhikode",
+    "Wayanad",
+    "Kannur",
+    "Kasaragod",
+] as const;
+
+const PICKUP_FIELDS = [
+    "pickup_address_line",
+    "pickup_city",
+    "pickup_district",
+    "pickup_state",
+    "pickup_pincode",
+    "note",
+] as const;
+
+type PickupField = (typeof PICKUP_FIELDS)[number];
+type PickupAddressState = Record<PickupField, string>;
+type PickupFieldErrors = Partial<Record<PickupField, string>>;
+type FieldElement =
+    | HTMLInputElement
+    | HTMLSelectElement
+    | HTMLTextAreaElement;
+
+const PINCODE_REGEX = /^[0-9]{6}$/;
+const DEFAULT_ORDER_ERROR =
+    "Unable to place the order. Please check your details and try again.";
+
+const getInputClassName = (hasError: boolean, extraClasses = "") => {
+    const base = extraClasses ? `form-input ${extraClasses}` : "form-input";
+
+    return hasError
+        ? `${base} border border-red-500 focus:border-red-500 focus:outline-none focus:ring-2 focus:ring-red-200`
+        : base;
+};
+
+const validatePickupForm = (
+    address: PickupAddressState
+): PickupFieldErrors => {
+    const errors: PickupFieldErrors = {};
+    const addressLine = address.pickup_address_line.trim();
+    const city = address.pickup_city.trim();
+    const district = address.pickup_district.trim();
+    const state = address.pickup_state.trim();
+    const pincode = address.pickup_pincode.trim();
+    const note = address.note.trim();
+
+    if (!addressLine) {
+        errors.pickup_address_line = "Please enter your pickup address.";
+    } else if (addressLine.length > 244) {
+        errors.pickup_address_line =
+            "Pickup address must be 244 characters or fewer.";
+    }
+
+    if (!city) {
+        errors.pickup_city = "Please enter your city.";
+    } else if (city.length > 100) {
+        errors.pickup_city = "City must be 100 characters or fewer.";
+    }
+
+    if (!district) {
+        errors.pickup_district = "Please select your district.";
+    } else if (
+        !KERALA_DISTRICTS.includes(
+            district as (typeof KERALA_DISTRICTS)[number]
+        )
+    ) {
+        errors.pickup_district = "Please select a valid district.";
+    }
+
+    if (state !== "Kerala") {
+        errors.pickup_state = "Pickup is currently available only in Kerala.";
+    }
+
+    if (!pincode) {
+        errors.pickup_pincode = "Please enter your pincode.";
+    } else if (!PINCODE_REGEX.test(pincode)) {
+        errors.pickup_pincode = "Enter a valid 6-digit pincode.";
+    }
+
+    if (note.length > 200) {
+        errors.note = "Additional note must be 200 characters or fewer.";
+    }
+
+    return errors;
+};
+
+const flattenDrfMessages = (value: unknown): string[] => {
+    if (typeof value === "string" && value.trim()) {
+        return [value.trim()];
+    }
+
+    if (Array.isArray(value)) {
+        return value.flatMap(flattenDrfMessages);
+    }
+
+    if (value && typeof value === "object") {
+        return Object.values(value as Record<string, unknown>).flatMap(
+            flattenDrfMessages
+        );
+    }
+
+    return [];
+};
+
+const parseOrderApiError = (
+    error: unknown
+): { fieldErrors: PickupFieldErrors; formError: string } => {
+    if (!isAxiosError(error)) {
+        return { fieldErrors: {}, formError: DEFAULT_ORDER_ERROR };
+    }
+
+    if (!error.response) {
+        return {
+            fieldErrors: {},
+            formError:
+                "Unable to reach the server. Please check your connection and try again.",
+        };
+    }
+
+    const statusFallback =
+        error.response.status === 401
+            ? "Your session has expired. Please log in again."
+            : error.response.status === 403
+              ? "You do not have permission to place this order."
+              : DEFAULT_ORDER_ERROR;
+
+    const data: unknown = error.response.data;
+
+    if (typeof data === "string") {
+        const trimmed = data.trim();
+        return {
+            fieldErrors: {},
+            formError:
+                trimmed && !trimmed.startsWith("<")
+                    ? trimmed
+                    : statusFallback,
+        };
+    }
+
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+        return { fieldErrors: {}, formError: statusFallback };
+    }
+
+    const record = data as Record<string, unknown>;
+    const fieldErrors: PickupFieldErrors = {};
+    const pickupFieldSet = new Set<string>(PICKUP_FIELDS);
+    const otherMessages: string[] = [];
+
+    for (const field of PICKUP_FIELDS) {
+        const message = flattenDrfMessages(record[field])[0];
+        if (message) {
+            fieldErrors[field] = message;
+        }
+    }
+
+    for (const [key, value] of Object.entries(record)) {
+        if (pickupFieldSet.has(key)) {
+            continue;
+        }
+
+        const message = flattenDrfMessages(value)[0];
+        if (!message) {
+            continue;
+        }
+
+        if (key === "items") {
+            otherMessages.push(`Order items: ${message}`);
+        } else {
+            otherMessages.push(message);
+        }
+    }
+
+    if (otherMessages.length > 0) {
+        return {
+            fieldErrors,
+            formError: otherMessages[0],
+        };
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+        return {
+            fieldErrors,
+            formError: "Please fix the highlighted fields and try again.",
+        };
+    }
+
+    return {
+        fieldErrors: {},
+        formError: statusFallback,
+    };
+};
+
 type PickupState = {
     shop: Shop;
     services: ShopService[];
@@ -30,7 +236,7 @@ function PickupDetails() {
 
     const state = location.state as PickupState | null;
 
-    const [address, setAddress] = useState({
+    const [address, setAddress] = useState<PickupAddressState>({
         pickup_address_line: "",
         pickup_city: "",
         pickup_district: "",
@@ -39,7 +245,14 @@ function PickupDetails() {
         note: "",
     });
 
+    const [fieldErrors, setFieldErrors] = useState<PickupFieldErrors>({});
+    const [formError, setFormError] = useState("");
     const [submitting, setSubmitting] = useState(false);
+    const submittingRef = useRef(false);
+    const fieldRefs = useRef<Partial<Record<PickupField, FieldElement | null>>>(
+        {}
+    );
+    const formErrorRef = useRef<HTMLDivElement | null>(null);
 
     const selectedServices = state?.services || [];
     const selectedQuantities = state?.selectedServices || {};
@@ -84,49 +297,133 @@ function PickupDetails() {
         );
     }
 
-    const handleCreateOrder = async () => {
+    const updateAddressField = (field: PickupField, value: string) => {
+        setAddress((current) => ({
+            ...current,
+            [field]: value,
+        }));
+
+        setFieldErrors((current) => {
+            if (!current[field]) {
+                return current;
+            }
+
+            const next = { ...current };
+            delete next[field];
+            return next;
+        });
+
+        if (formError) {
+            setFormError("");
+        }
+    };
+
+    const focusFirstInvalidField = (errors: PickupFieldErrors) => {
+        const firstField = PICKUP_FIELDS.find((field) =>
+            Boolean(errors[field])
+        );
+        if (!firstField) {
+            return;
+        }
+
+        const element = fieldRefs.current[firstField];
+        if (!element) {
+            return;
+        }
+
+        element.scrollIntoView({ behavior: "smooth", block: "center" });
+        element.focus({ preventScroll: true });
+    };
+
+    const scrollToFormError = () => {
+        requestAnimationFrame(() => {
+            formErrorRef.current?.scrollIntoView({
+                behavior: "smooth",
+                block: "center",
+            });
+        });
+    };
+
+    const handleCreateOrder = async (event?: FormEvent<HTMLFormElement>) => {
+        event?.preventDefault();
+
+        if (submittingRef.current || submitting || !state.shop.id) return;
+
+        const validationErrors = validatePickupForm(address);
+        if (Object.keys(validationErrors).length > 0) {
+            setFieldErrors(validationErrors);
+            setFormError("Please fix the highlighted fields and try again.");
+            focusFirstInvalidField(validationErrors);
+            return;
+        }
+
+        const items = selectedServices.map((service) => ({
+            shop_service: service.id,
+            quantity: selectedQuantities[service.id] ?? 1,
+        }));
+
+        if (
+            items.length === 0 ||
+            items.some(
+                (item) =>
+                    !item.shop_service ||
+                    !Number.isInteger(item.quantity) ||
+                    item.quantity < 1
+            )
+        ) {
+            setFieldErrors({});
+            setFormError(
+                "Please select at least one valid service before placing your order."
+            );
+            scrollToFormError();
+            return;
+        }
+
+        setFieldErrors({});
+        setFormError("");
+        submittingRef.current = true;
+        setSubmitting(true);
+
         try {
-            if (!state.shop.id) return;
-
-            setSubmitting(true);
-
-            const items = selectedServices.map((service) => ({
-                shop_service: service.id,
-                quantity:
-                    selectedQuantities[service.id] || 1,
-            }));
-
             const orderData = {
                 shop: state.shop.id,
-                ...address,
+                pickup_address_line: address.pickup_address_line.trim(),
+                pickup_city: address.pickup_city.trim(),
+                pickup_district: address.pickup_district.trim(),
+                pickup_state: address.pickup_state.trim(),
+                pickup_pincode: address.pickup_pincode.trim(),
+                note: address.note.trim(),
                 items,
             };
 
             const order = await createOrder(orderData);
 
-            console.log("ORDER CREATED:", order);
+            if (order.id == null) {
+                navigate("/customer/orders", { replace: true });
+                return;
+            }
 
-            /*
-             * Later we can navigate to:
-             * /customer/orders/:id
-             *
-             * once the exact response structure is confirmed.
-             */
-
-            alert("Order created successfully!");
-
-            navigate("/customer/orders");
+            navigate(`/customer/orders/${order.id}`, {
+                replace: true,
+            });
         } catch (error) {
             console.error(
                 "ORDER CREATION FAILED:",
                 error
             );
 
-            alert(
-                "Unable to place the order. Please check your details and try again."
-            );
-        } finally {
+            const parsedError = parseOrderApiError(error);
+            setFieldErrors(parsedError.fieldErrors);
+            setFormError(parsedError.formError);
+
+            submittingRef.current = false;
             setSubmitting(false);
+
+            if (Object.keys(parsedError.fieldErrors).length > 0) {
+                focusFirstInvalidField(parsedError.fieldErrors);
+            } else {
+                scrollToFormError();
+            }
         }
     };
 
@@ -199,182 +496,287 @@ function PickupDetails() {
                             </h2>
                         </div>
 
-                        <div className="mt-6 space-y-5">
+                        <form onSubmit={handleCreateOrder} noValidate>
+                            <div className="mt-6 space-y-5">
 
-                            <FormField
-                                label="Pickup address"
-                            >
-                                <input
-                                    value={
-                                        address.pickup_address_line
-                                    }
-                                    onChange={(e) =>
-                                        setAddress({
-                                            ...address,
-                                            pickup_address_line:
-                                                e.target.value,
-                                        })
-                                    }
-                                    placeholder="House name, street, locality"
-                                    className="form-input"
-                                />
-                            </FormField>
-
-                            <div className="grid gap-5 sm:grid-cols-2">
-                                <FormField label="City">
+                                <FormField
+                                    label="Pickup address"
+                                    htmlFor="pickup_address_line"
+                                    error={fieldErrors.pickup_address_line}
+                                >
                                     <input
+                                        id="pickup_address_line"
+                                        name="pickup_address_line"
+                                        ref={(element) => {
+                                            fieldRefs.current.pickup_address_line =
+                                                element;
+                                        }}
                                         value={
-                                            address.pickup_city
+                                            address.pickup_address_line
                                         }
                                         onChange={(e) =>
-                                            setAddress({
-                                                ...address,
-                                                pickup_city:
-                                                    e.target.value,
-                                            })
+                                            updateAddressField(
+                                                "pickup_address_line",
+                                                e.target.value
+                                            )
                                         }
-                                        placeholder="Enter city"
-                                        className="form-input"
+                                        placeholder="House name, street, locality"
+                                        aria-invalid={Boolean(
+                                            fieldErrors.pickup_address_line
+                                        )}
+                                        aria-describedby={
+                                            fieldErrors.pickup_address_line
+                                                ? "pickup_address_line-error"
+                                                : undefined
+                                        }
+                                        className={getInputClassName(
+                                            Boolean(
+                                                fieldErrors.pickup_address_line
+                                            )
+                                        )}
                                     />
                                 </FormField>
 
-                                <FormField label="District">
-                                    <select
-                                        value={
-                                            address.pickup_district
-                                        }
-                                        onChange={(e) =>
-                                            setAddress({
-                                                ...address,
-                                                pickup_district:
-                                                    e.target.value,
-                                            })
-                                        }
-                                        className="form-input"
+                                <div className="grid gap-5 sm:grid-cols-2">
+                                    <FormField
+                                        label="City"
+                                        htmlFor="pickup_city"
+                                        error={fieldErrors.pickup_city}
                                     >
-                                        <option value="">
-                                            Select district
-                                        </option>
-                                        <option value="Thiruvananthapuram">
-                                            Thiruvananthapuram
-                                        </option>
-                                        <option value="Kollam">
-                                            Kollam
-                                        </option>
-                                        <option value="Pathanamthitta">
-                                            Pathanamthitta
-                                        </option>
-                                        <option value="Alappuzha">
-                                            Alappuzha
-                                        </option>
-                                        <option value="Kottayam">
-                                            Kottayam
-                                        </option>
-                                        <option value="Idukki">
-                                            Idukki
-                                        </option>
-                                        <option value="Ernakulam">
-                                            Ernakulam
-                                        </option>
-                                        <option value="Thrissur">
-                                            Thrissur
-                                        </option>
-                                        <option value="Palakkad">
-                                            Palakkad
-                                        </option>
-                                        <option value="Malappuram">
-                                            Malappuram
-                                        </option>
-                                        <option value="Kozhikode">
-                                            Kozhikode
-                                        </option>
-                                        <option value="Wayanad">
-                                            Wayanad
-                                        </option>
-                                        <option value="Kannur">
-                                            Kannur
-                                        </option>
-                                        <option value="Kasaragod">
-                                            Kasaragod
-                                        </option>
-                                    </select>
-                                </FormField>
-                            </div>
+                                        <input
+                                            id="pickup_city"
+                                            name="pickup_city"
+                                            ref={(element) => {
+                                                fieldRefs.current.pickup_city =
+                                                    element;
+                                            }}
+                                            value={
+                                                address.pickup_city
+                                            }
+                                            onChange={(e) =>
+                                                updateAddressField(
+                                                    "pickup_city",
+                                                    e.target.value
+                                                )
+                                            }
+                                            placeholder="Enter city"
+                                            aria-invalid={Boolean(
+                                                fieldErrors.pickup_city
+                                            )}
+                                            aria-describedby={
+                                                fieldErrors.pickup_city
+                                                    ? "pickup_city-error"
+                                                    : undefined
+                                            }
+                                            className={getInputClassName(
+                                                Boolean(
+                                                    fieldErrors.pickup_city
+                                                )
+                                            )}
+                                        />
+                                    </FormField>
 
-                            <div className="grid gap-5 sm:grid-cols-2">
-                                <FormField label="State">
-                                    <input
-                                        value={
-                                            address.pickup_state
-                                        }
-                                        readOnly
-                                        className="form-input bg-[#F8FBFF]"
-                                    />
-                                </FormField>
-
-                                <FormField label="Pincode">
-                                    <input
-                                        value={
-                                            address.pickup_pincode
-                                        }
-                                        onChange={(e) =>
-                                            setAddress({
-                                                ...address,
-                                                pickup_pincode:
-                                                    e.target.value,
-                                            })
-                                        }
-                                        placeholder="Enter pincode"
-                                        inputMode="numeric"
-                                        maxLength={6}
-                                        className="form-input"
-                                    />
-                                </FormField>
-                            </div>
-
-                            <FormField
-                                label={
-                                    <span className="flex items-center gap-2">
-                                        Additional note
-                                        <span className="rounded-full bg-[#EAF4FF] px-2 py-0.5 text-xs font-normal text-[#496C9E]">
-                                            Optional
-                                        </span>
-                                    </span>
-                                }
-                            >
-                                <textarea
-                                    value={address.note}
-                                    onChange={(e) =>
-                                        setAddress({
-                                            ...address,
-                                            note: e.target.value,
-                                        })
-                                    }
-                                    maxLength={200}
-                                    rows={4}
-                                    placeholder="Any special instructions for pickup? (Optional)"
-                                    className="form-input resize-none py-3"
-                                />
-
-                                <div className="mt-1 text-right text-xs text-[#7182A3]">
-                                    {address.note.length}/200
+                                    <FormField
+                                        label="District"
+                                        htmlFor="pickup_district"
+                                        error={fieldErrors.pickup_district}
+                                    >
+                                        <select
+                                            id="pickup_district"
+                                            name="pickup_district"
+                                            ref={(element) => {
+                                                fieldRefs.current.pickup_district =
+                                                    element;
+                                            }}
+                                            value={
+                                                address.pickup_district
+                                            }
+                                            onChange={(e) =>
+                                                updateAddressField(
+                                                    "pickup_district",
+                                                    e.target.value
+                                                )
+                                            }
+                                            aria-invalid={Boolean(
+                                                fieldErrors.pickup_district
+                                            )}
+                                            aria-describedby={
+                                                fieldErrors.pickup_district
+                                                    ? "pickup_district-error"
+                                                    : undefined
+                                            }
+                                            className={getInputClassName(
+                                                Boolean(
+                                                    fieldErrors.pickup_district
+                                                )
+                                            )}
+                                        >
+                                            <option value="">
+                                                Select district
+                                            </option>
+                                            {KERALA_DISTRICTS.map(
+                                                (district) => (
+                                                    <option
+                                                        key={district}
+                                                        value={district}
+                                                    >
+                                                        {district}
+                                                    </option>
+                                                )
+                                            )}
+                                        </select>
+                                    </FormField>
                                 </div>
-                            </FormField>
-                        </div>
 
-                        <Button
-                            onClick={handleCreateOrder}
-                            disabled={submitting}
-                            className="mt-5 h-12 w-full rounded-xl bg-[#087CC1] text-base font-semibold hover:bg-[#076FAE]"
-                        >
-                            {submitting
-                                ? "Placing order..."
-                                : "Place Order"}
+                                <div className="grid gap-5 sm:grid-cols-2">
+                                    <FormField
+                                        label="State"
+                                        htmlFor="pickup_state"
+                                        error={fieldErrors.pickup_state}
+                                    >
+                                        <input
+                                            id="pickup_state"
+                                            name="pickup_state"
+                                            ref={(element) => {
+                                                fieldRefs.current.pickup_state =
+                                                    element;
+                                            }}
+                                            value={
+                                                address.pickup_state
+                                            }
+                                            readOnly
+                                            aria-invalid={Boolean(
+                                                fieldErrors.pickup_state
+                                            )}
+                                            aria-describedby={
+                                                fieldErrors.pickup_state
+                                                    ? "pickup_state-error"
+                                                    : undefined
+                                            }
+                                            className={getInputClassName(
+                                                Boolean(
+                                                    fieldErrors.pickup_state
+                                                ),
+                                                "bg-[#F8FBFF]"
+                                            )}
+                                        />
+                                    </FormField>
 
-                            {!submitting && (
-                                <ArrowRight className="ml-2 h-4 w-4" />
+                                    <FormField
+                                        label="Pincode"
+                                        htmlFor="pickup_pincode"
+                                        error={fieldErrors.pickup_pincode}
+                                    >
+                                        <input
+                                            id="pickup_pincode"
+                                            name="pickup_pincode"
+                                            ref={(element) => {
+                                                fieldRefs.current.pickup_pincode =
+                                                    element;
+                                            }}
+                                            value={
+                                                address.pickup_pincode
+                                            }
+                                            onChange={(e) =>
+                                                updateAddressField(
+                                                    "pickup_pincode",
+                                                    e.target.value
+                                                )
+                                            }
+                                            placeholder="Enter pincode"
+                                            inputMode="numeric"
+                                            maxLength={6}
+                                            aria-invalid={Boolean(
+                                                fieldErrors.pickup_pincode
+                                            )}
+                                            aria-describedby={
+                                                fieldErrors.pickup_pincode
+                                                    ? "pickup_pincode-error"
+                                                    : undefined
+                                            }
+                                            className={getInputClassName(
+                                                Boolean(
+                                                    fieldErrors.pickup_pincode
+                                                )
+                                            )}
+                                        />
+                                    </FormField>
+                                </div>
+
+                                <FormField
+                                    label={
+                                        <span className="flex items-center gap-2">
+                                            Additional note
+                                            <span className="rounded-full bg-[#EAF4FF] px-2 py-0.5 text-xs font-normal text-[#496C9E]">
+                                                Optional
+                                            </span>
+                                        </span>
+                                    }
+                                    htmlFor="note"
+                                    error={fieldErrors.note}
+                                >
+                                    <textarea
+                                        id="note"
+                                        name="note"
+                                        ref={(element) => {
+                                            fieldRefs.current.note = element;
+                                        }}
+                                        value={address.note}
+                                        onChange={(e) =>
+                                            updateAddressField(
+                                                "note",
+                                                e.target.value
+                                            )
+                                        }
+                                        maxLength={200}
+                                        rows={4}
+                                        placeholder="Any special instructions for pickup? (Optional)"
+                                        aria-invalid={Boolean(fieldErrors.note)}
+                                        aria-describedby={
+                                            fieldErrors.note
+                                                ? "note-error"
+                                                : undefined
+                                        }
+                                        className={getInputClassName(
+                                            Boolean(fieldErrors.note),
+                                            "resize-none py-3"
+                                        )}
+                                    />
+
+                                    <div className="mt-1 text-right text-xs text-[#7182A3]">
+                                        {address.note.length}/200
+                                    </div>
+                                </FormField>
+                            </div>
+
+                            {formError && (
+                                <div
+                                    ref={formErrorRef}
+                                    role="alert"
+                                    className="mt-5 flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+                                >
+                                    <AlertCircle
+                                        className="mt-0.5 h-4 w-4 shrink-0 text-red-600"
+                                        aria-hidden="true"
+                                    />
+                                    <span>{formError}</span>
+                                </div>
                             )}
-                        </Button>
+
+                            <Button
+                                type="submit"
+                                disabled={submitting}
+                                className="mt-5 h-12 w-full rounded-xl bg-[#087CC1] text-base font-semibold hover:bg-[#076FAE]"
+                            >
+                                {submitting
+                                    ? "Placing order..."
+                                    : "Place Order"}
+
+                                {!submitting && (
+                                    <ArrowRight className="ml-2 h-4 w-4" />
+                                )}
+                            </Button>
+                        </form>
 
                         <p className="mt-3 text-center text-xs text-[#7182A3]">
                             By placing this order, you
@@ -560,21 +962,44 @@ function ProgressLine() {
     );
 }
 
+function FieldErrorText({ id, message }: { id?: string; message?: string }) {
+    if (!message) return null;
+
+    return (
+        <p
+            id={id}
+            className="mt-1.5 text-xs font-medium text-red-600"
+            role="alert"
+        >
+            {message}
+        </p>
+    );
+}
+
 function FormField({
     label,
+    htmlFor,
+    error,
     children,
 }: {
     label: React.ReactNode;
+    htmlFor: string;
+    error?: string;
     children: React.ReactNode;
 }) {
     return (
-        <label className="block">
-            <span className="mb-2 block text-sm font-medium text-[#10194A]">
+        <div className="block">
+            <label
+                htmlFor={htmlFor}
+                className="mb-2 block text-sm font-medium text-[#10194A]"
+            >
                 {label}
-            </span>
+            </label>
 
             {children}
-        </label>
+
+            <FieldErrorText id={`${htmlFor}-error`} message={error} />
+        </div>
     );
 }
 

@@ -515,7 +515,7 @@ function Home() {
 
                         <button
                             type="button"
-                            onClick={() => navigate("/customer/services")}
+                            onClick={() => navigate("/customer/shops")}
                             className="group flex w-full max-w-xl items-center justify-center gap-3 rounded-lg border-2 border-blue-600 px-6 py-4 font-semibold text-blue-600 transition hover:bg-blue-600 hover:text-white"
                         >
                             View All Services
