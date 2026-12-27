@@ -27,6 +27,8 @@ class CustomerOrderCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = (
+            "id",
+            "order_number",
             "shop",
             "note",
             "pickup_address_line",
@@ -35,6 +37,10 @@ class CustomerOrderCreateSerializer(serializers.ModelSerializer):
             "pickup_state",
             "pickup_pincode",
             "items",
+        )
+        read_only_fields = (
+            "id",
+            "order_number",
         )
 
     def create(self, validated_data):

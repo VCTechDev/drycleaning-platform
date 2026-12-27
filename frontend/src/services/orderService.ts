@@ -84,9 +84,26 @@ export interface CreateOrderData {
     }[];
 }
 
-export const createOrder = async (orderData: CreateOrderData) => {
+export interface CreateOrderResponse {
+    id: number;
+    order_number: string;
+    shop: number;
+    note: string;
+    pickup_address_line: string;
+    pickup_city: string;
+    pickup_district: string;
+    pickup_state: string;
+    pickup_pincode: string;
+}
+
+export const createOrder = async (
+    orderData: CreateOrderData
+): Promise<CreateOrderResponse> => {
     try {
-        const response = await api.post("/orders/", orderData);
+        const response = await api.post<CreateOrderResponse>(
+            "/orders/",
+            orderData
+        );
         return response.data;
     } catch (error: unknown) {
         console.log("ORDER DATA:", orderData);
